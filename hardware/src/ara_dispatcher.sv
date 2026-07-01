@@ -3555,17 +3555,21 @@ endfunction
         endcase
       end
 
+      if (ara_req_d.op inside {[VCPOP:VFIRST]} || ara_req_d.is_mask_instr == 1'b1) begin
+        reshuffle_req_d = '0;
+      end
+
       // Reshuffle if at least one of the three registers needs a reshuffle
       if (|reshuffle_req_d && !reshuffle_pending_q) begin
         // Instruction is of one of the RVV types
         automatic rvv_instruction_t insn = rvv_instruction_t'(acc_req_i.insn.instr);
 
-      //   // Stall the interface, and inject a reshuffling instruction
-      //   acc_resp_o.req_ready  = 1'b0;
-      //   acc_resp_o.resp_valid = 1'b0;
-      //   ara_req_valid_d  = 1'b0;
+        // Stall the interface, and inject a reshuffling instruction
+        acc_resp_o.req_ready  = 1'b0;
+        acc_resp_o.resp_valid = 1'b0;
+        ara_req_valid_d  = 1'b0;
 
-      //   vcpop_disp_d = 0;
+        vcpop_disp_d = 0;
 
         // Reshuffle
         if (~store_pending_i) begin
