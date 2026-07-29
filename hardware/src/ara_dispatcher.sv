@@ -1584,7 +1584,8 @@ endfunction
                           ara_req_d.op             = ara_pkg::VCPOP;
                           ara_req_d.use_vs1        = 1'b0;
                           mask_instr_cnt_d         = 1;
-
+                          ara_req_d.vtype.vsew     = EW8;
+                          ara_req_d.eew_vd_op      = EW64;
                           // We operate on ceil(vl/8) bytes
                           ara_req_d.vl             = (vl_q >> 3) + |vl_q[2:0];
                           if (vl_q == 0) begin
@@ -1623,7 +1624,8 @@ endfunction
                           ara_req_d.op             = ara_pkg::VFIRST;
                           ara_req_d.use_vs1        = 1'b0;
                           mask_instr_cnt_d         = 1;
-
+                          ara_req_d.vtype.vsew     = EW8;
+                          ara_req_d.eew_vd_op      = EW64;
                           // We operate on ceil(vl/8) bytes
                           ara_req_d.vl             = (vl_q >> 3) + |vl_q[2:0];
                           if (vl_q == 0) begin
@@ -1699,9 +1701,10 @@ endfunction
                       5'b00001: begin   
                         //VMSBF sets all bits before the idx found by VFIRST
                         if (mask_instr_cnt_q == 0) begin
-                          ara_req_d.op      = ara_pkg::VFIRST;
-                          ara_req_d.use_vs1 = 1'b0;
-
+                          ara_req_d.op                = ara_pkg::VFIRST;
+                          ara_req_d.use_vs1           = 1'b0;
+                          ara_req_d.vtype.vsew        = EW8;
+                          ara_req_d.eew_vd_op         = EW64;
                           // We operate on ceil(vl/8) bytes
                           ara_req_d.vl                = (vl_q >> 3) + |vl_q[2:0];
                           if (vl_q == 0) begin                                        // If vl_q = 0, it will not participate during reduction
@@ -1773,7 +1776,8 @@ endfunction
                         if (mask_instr_cnt_q == 0) begin
                           ara_req_d.op                = ara_pkg::VFIRST;
                           ara_req_d.use_vs1           = 1'b0;
-
+                          ara_req_d.vtype.vsew        = EW8;
+                          ara_req_d.eew_vd_op         = EW64;
                           // We operate on ceil(vl/8) bytes
                           ara_req_d.vl                = (vl_q >> 3) + |vl_q[2:0];
                           if (vl_q == 0) begin                                        // If vl_q = 0, it will not participate during reduction
@@ -1845,7 +1849,8 @@ endfunction
                         if (mask_instr_cnt_q == 0) begin
                           ara_req_d.op                = ara_pkg::VFIRST;
                           ara_req_d.use_vs1           = 1'b0;
-
+                          ara_req_d.vtype.vsew        = EW8;
+                          ara_req_d.eew_vd_op         = EW64;
                           // We operate on ceil(vl/8) bytes
                           ara_req_d.vl                = (vl_q >> 3) + |vl_q[2:0];
                           if (vl_q == 0) begin                                        // If vl_q = 0, it will not participate during reduction
