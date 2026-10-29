@@ -3904,7 +3904,11 @@ endfunction
     // Update the EEW
     if (state_q != RESHUFFLE_LD && state_q != RESHUFFLE_ST && state_q != RESHUFFLE_WAIT) begin
       if (ara_req_d.use_vd && ara_req_ready_i) begin
-        unique case (ara_req_d.emul)
+        if (ara_req_d.op inside {[VMFEQ:VMSGTU], [VMSGT:VMSBC], [VMANDNOT:VMXNOR]}) begin
+          // Mask is always stored in EW8 format
+          eew_d[ara_req_d.vd]       = EW8;
+          eew_valid_d[ara_req_d.vd] = 1'b1;
+        end else unique case (ara_req_d.emul)
           LMUL_1: begin
             for (int i = 0; i < 1; i++) begin
               eew_d[ara_req_d.vd + i]       = ara_req_d.vtype.vsew;

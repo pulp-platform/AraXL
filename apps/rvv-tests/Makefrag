@@ -187,6 +187,7 @@ ara_tests_all = vaadd \
 ara_tests = vadd \
                vwadd \
                vand \
+               vmseq \
                vsll \
                vnsrl \
                vmin \

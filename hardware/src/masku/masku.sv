@@ -570,10 +570,12 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
                   automatic int dest_bit_seq  = b + vrf_pnt_q;
                   automatic int dest_byte_seq = dest_bit_seq / StrbWidth;
                   automatic int dest_byte     = shuffle_index(dest_byte_seq, NrLanes, EW8);
+                  automatic int dest_byte_lane   = dest_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
+                  automatic int dest_byte_offset = dest_byte[idx_width(StrbWidth)-1:0];
 
                   alu_result_flat[StrbWidth*dest_byte + dest_bit_seq[idx_width(StrbWidth)-1:0]] =
                   (!vinsn_issue.vm && !masku_operand_a_i[src_byte_lane][8*src_byte_offset+1]) ?
-                  masku_operand_b_i[src_byte_lane][8*src_byte_offset] :
+                  masku_operand_b_i[dest_byte_lane][8*dest_byte_offset + dest_bit_seq[idx_width(StrbWidth)-1:0]] :
                   masku_operand_a_i[src_byte_lane][8*src_byte_offset];
                 `else
                   automatic int src_byte        = shuffle_index(1*b, NrLanes, EW8);
@@ -599,10 +601,12 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
                   automatic int dest_bit_seq  = b + vrf_pnt_q;
                   automatic int dest_byte_seq = dest_bit_seq / StrbWidth;
                   automatic int dest_byte     = shuffle_index(dest_byte_seq, NrLanes, EW8);
+                  automatic int dest_byte_lane   = dest_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
+                  automatic int dest_byte_offset = dest_byte[idx_width(StrbWidth)-1:0];
 
                   alu_result_flat[StrbWidth*dest_byte + dest_bit_seq[idx_width(StrbWidth)-1:0]] =
                   (!vinsn_issue.vm && !masku_operand_a_i[src_byte_lane][8*src_byte_offset+1]) ?
-                  masku_operand_b_i[src_byte_lane][8*src_byte_offset] :
+                  masku_operand_b_i[dest_byte_lane][8*dest_byte_offset + dest_bit_seq[idx_width(StrbWidth)-1:0]] :
                   masku_operand_a_i[src_byte_lane][8*src_byte_offset];
                 `else
                   automatic int src_byte        = shuffle_index(2*b, NrLanes, EW16);
@@ -628,10 +632,12 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
                   automatic int dest_bit_seq  = b + vrf_pnt_q;
                   automatic int dest_byte_seq = dest_bit_seq / StrbWidth;
                   automatic int dest_byte     = shuffle_index(dest_byte_seq, NrLanes, EW8);
+                  automatic int dest_byte_lane   = dest_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
+                  automatic int dest_byte_offset = dest_byte[idx_width(StrbWidth)-1:0];
 
                   alu_result_flat[StrbWidth*dest_byte + dest_bit_seq[idx_width(StrbWidth)-1:0]] =
                   (!vinsn_issue.vm && !masku_operand_a_i[src_byte_lane][8*src_byte_offset+1]) ?
-                  masku_operand_b_i[src_byte_lane][8*src_byte_offset] :
+                  masku_operand_b_i[dest_byte_lane][8*dest_byte_offset + dest_bit_seq[idx_width(StrbWidth)-1:0]] :
                   masku_operand_a_i[src_byte_lane][8*src_byte_offset];
                 `else
                   automatic int src_byte        = shuffle_index(4*b, NrLanes, EW32);
@@ -657,10 +663,12 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
                 automatic int dest_bit_seq  = b + vrf_pnt_q;
                 automatic int dest_byte_seq = dest_bit_seq / StrbWidth;
                 automatic int dest_byte     = shuffle_index(dest_byte_seq, NrLanes, EW8);
+                automatic int dest_byte_lane   = dest_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
+                automatic int dest_byte_offset = dest_byte[idx_width(StrbWidth)-1:0];
 
                 alu_result_flat[StrbWidth*dest_byte + dest_bit_seq[idx_width(StrbWidth)-1:0]] =
                   (!vinsn_issue.vm && !masku_operand_a_i[src_byte_lane][8*src_byte_offset+1]) ?
-                  masku_operand_b_i[src_byte_lane][8*src_byte_offset] :
+                  masku_operand_b_i[dest_byte_lane][8*dest_byte_offset + dest_bit_seq[idx_width(StrbWidth)-1:0]] :
                   masku_operand_a_i[src_byte_lane][8*src_byte_offset];
               `else
                 automatic int src_byte        = shuffle_index(8*b, NrLanes, EW64);
@@ -835,6 +843,7 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
   logic [NrLanes-1:0] fake_a_valid;
   logic last_incoming_a;
   logic unbalanced_a;
+  vlen_t remaining_a;
 
   // Information about which is the target FU of the request
   assign masku_operand_fu = (vinsn_issue.op inside {[VMFEQ:VMFGE]}) ? MaskFUMFpu : MaskFUAlu;
@@ -885,14 +894,16 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
     result_scalar_valid_d = result_scalar_valid_o;
 
     // Balance the incoming valid
-    unbalanced_a = (|commit_cnt_q[idx_width(NrLanes)-1:0] != 1'b0) ? 1'b1 : 1'b0;
-    last_incoming_a = ((commit_cnt_q - vrf_pnt_q) < NrLanes) ? 1'b1 : 1'b0;
-    fake_a_valid[0] = 1'b0;
+    // issue_cnt_q tracks the elements still being accumulated in the current result word.
+    // commit_cnt_q cannot be used here because masked instructions also decrement it while
+    // consuming predicate-mask beats.
+    remaining_a    = issue_cnt_q - vrf_pnt_q;
+    unbalanced_a   = |remaining_a[idx_width(NrLanes)-1:0];
+    last_incoming_a = remaining_a < NrLanes;
+    fake_a_valid   = '0;
     for (int unsigned i = 1; i < NrLanes; i++)
-      if (i >= {1'b0, commit_cnt_q[idx_width(NrLanes)-1:0]})
+      if (i >= {1'b0, remaining_a[idx_width(NrLanes)-1:0]})
         fake_a_valid[i] = last_incoming_a & unbalanced_a;
-      else
-        fake_a_valid = 1'b0;
 
     /////////////////////
     //  Mask Operands  //
@@ -967,9 +978,12 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
         // Trigger the request signal
         mask_queue_valid_d[mask_queue_write_pnt_q] = {NrLanes{1'b1}};
 
-        // Are there lanes with no valid elements?
-        // If so, mute their request signal
-        if (read_cnt_q < NrLanes)
+        // Are there lanes with no valid elements? If so, mute their request signal.
+        // Comparisons are an exception: the lane sequencer rounds every lane up to the
+        // same number of micro-operations, so padded lanes must receive the final mask
+        // beat as well. bit_enable masks their tail results before writeback.
+        if (read_cnt_q < NrLanes &&
+            !(vinsn_issue.op inside {[VMFEQ:VMSGTU], [VMSGT:VMSBC]}))
           mask_queue_valid_d[mask_queue_write_pnt_q] = (1 << read_cnt_q) - 1;
 
         // Consumed all valid bytes from the lane operands
@@ -1365,6 +1379,17 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
       vinsn_queue_d.commit_cnt += 1;
     end
   end: p_masku
+
+  `ifndef SYNTHESIS
+  always @(posedge clk_i) begin : p_trace_mask_layout
+    if (rst_ni && !vinsn_queue_full && pe_req_valid_i && !vinsn_running_q[pe_req_i.id] &&
+        (!pe_req_i.vm || pe_req_i.vfu == VFU_MaskUnit)) begin
+      $display("MASK_TRACE time=%0t path=%m event=ISSUE id=%0d op=%s vm=%0b vd=%0d use_vd=%0b eew_vmask=%0d eew_vd_op=%0d vsew=%0d vl=%0d",
+        $time, pe_req_i.id, pe_req_i.op.name(), pe_req_i.vm, pe_req_i.vd,
+        pe_req_i.use_vd, pe_req_i.eew_vmask, pe_req_i.eew_vd_op, pe_req_i.vtype.vsew, pe_req_i.vl);
+    end
+  end
+  `endif
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin

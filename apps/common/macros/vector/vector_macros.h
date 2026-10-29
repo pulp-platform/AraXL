@@ -254,6 +254,7 @@ int test_case;
 #define VCMP_U32(casenum,vect,act...) {VSTORE_U32(vect); VCMP(uint32_t,%x,casenum,Ru32,act)}
 #define VCMP_U16(casenum,vect,act...) {VSTORE_U16(vect); VCMP(uint16_t,%x,casenum,Ru16,act)}
 #define VCMP_U8(casenum,vect,act...)  {VSTORE_U8(vect) ; VCMP(uint8_t, %x,casenum, Ru8,act)}
+#define VCMP_MASK(casenum,vect,act...) {VSTORE_MASK(vect); VCMP(uint8_t, %x,casenum, Ru8,act)}
 
 #define LVCMP_U8(casenum,vect,act)   {uint64_t vl; read_vl(vl); VSTORE_L8(vect);     \
                                        LVCMP(uint8_t, %x,casenum,vl, Lu8, act)}
@@ -299,6 +300,11 @@ int test_case;
 #define VSTORE_U32(vreg) VSTORE(uint32_t,e32,vreg,Ru32)
 #define VSTORE_U16(vreg) VSTORE(uint16_t,e16,vreg,Ru16)
 #define VSTORE_U8(vreg)  VSTORE(uint8_t ,e8 ,vreg,Ru8 )
+
+#define VSTORE_MASK(vreg)                                             \
+  do {                                                                \
+    asm volatile ("vsm.v "#vreg", (%0)\n" :: "r"(Ru8) : "memory");    \
+  } while (0)
 
 #define VSTORE_L64(vreg) VSTORE(uint64_t,e64,vreg,Lu64)
 #define VSTORE_L32(vreg) VSTORE(uint32_t,e32,vreg,Lu32)
