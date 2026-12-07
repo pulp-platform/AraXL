@@ -2,13 +2,14 @@
 // Solderpad Hardware License, Version 0.51, see LICENSE for details.
 // SPDX-License-Identifier: SHL-0.51
 //
-// Check response ordering when buffered unit-stride and indexed loads meet.
+// Check buffered load ordering and the metadata of queued stores.
 
 `include "axi/typedef.svh"
 module align_transition_case #(parameter int C=2, parameter bit STALL=0)(output logic done);
   import ara_pkg::*;
   import rvv_pkg::*;
   localparam int Bytes=16*C;
+  localparam int WriteBytes = Bytes <= 128 ? Bytes : 128;
   localparam int Beats=(127*8+Bytes-1)/Bytes;
   localparam int Total=Beats+4;
   typedef logic [63:0] addr_t;
@@ -61,6 +62,38 @@ module align_transition_case #(parameter int C=2, parameter bit STALL=0)(output 
     @(negedge clk);
     req.ar_valid=0;
   endtask
+  task automatic store_address(input ara_op_e op, input vew_e width, input int vl,
+                               input addr_t address);
+    @(negedge clk);
+    aw_meta = '{vew:width, vl:vlen_cluster_t'(vl), op:op, default:'0};
+    req.aw = '{addr:address, size:3'($clog2(WriteBytes)), default:'0};
+    req.aw_valid = 1;
+    do @(posedge clk); while (!rsp.aw_ready);
+    @(negedge clk);
+    req.aw_valid = 0;
+  endtask
+
+  task automatic store_word(input data_t expected_data, input strb_t expected_strb);
+    @(negedge clk);
+    req.w = '{data:'1, strb:(strb_t'(1) << WriteBytes) - 1'b1, last:1'b1, default:'0};
+    req.w_valid = 1;
+    out_rsp.w_ready = 0;
+    repeat (3) begin
+      @(posedge clk);
+      if (rsp.w_ready || !out_req.w_valid || !out_req.w.last ||
+          out_req.w.data !== expected_data || out_req.w.strb !== expected_strb)
+        $fatal(1, "C=%0d wrong queued write data while stalled", C);
+    end
+    @(negedge clk);
+    out_rsp.w_ready = 1;
+    @(posedge clk);
+    if (!rsp.w_ready || !out_req.w_valid || !out_req.w.last ||
+        out_req.w.data !== expected_data || out_req.w.strb !== expected_strb)
+      $fatal(1, "C=%0d wrong queued write data at handshake", C);
+    @(negedge clk);
+    req.w_valid = 0;
+  endtask
+
   initial begin
     done=0; rst_n=0; req='0; out_rsp='0; ar_meta='0; aw_meta='0; received=0; sent=0;
     repeat(3) @(negedge clk);
@@ -100,6 +133,12 @@ module align_transition_case #(parameter int C=2, parameter bit STALL=0)(output 
     wait(received==Total);
     repeat(3) @(negedge clk);
     if(sent!=Total || received!=Total) $fatal(1,"response count mismatch");
+    out_rsp.aw_ready = 1;
+    store_address(VSE, EW16, 3, 64'h80002000);
+    store_address(VSXE, EW32, 1, 64'h80002004);
+    aw_meta = '0;
+    store_word(data_t'(48'hffffffffffff), strb_t'(8'h3f));
+    store_word(data_t'(64'hffffffff00000000), strb_t'(8'hf0));
     $display("PASS align transition: C=%0d stall=%0d",C,STALL);
     done=1;
   end

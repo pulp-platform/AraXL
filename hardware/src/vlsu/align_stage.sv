@@ -369,7 +369,7 @@ typedef struct packed {
   ara_op_e op;
   vew_e vew;
   axi_addr_t addr;
-  rvv_pkg::vew_e vew;
+  vlen_cluster_t vl;
 } wr_req_track_t;
 
 // Tracking write requests
@@ -451,6 +451,7 @@ always_comb begin
     wr_track_d[wr_pnt_q].len           = axi_req_i.aw.len;
     wr_track_d[wr_pnt_q].op            = aw_metadata_i.op;
     wr_track_d[wr_pnt_q].vew           = aw_metadata_i.vew;
+    wr_track_d[wr_pnt_q].vl            = aw_metadata_i.vl;
     b_track_d[b_pnt_q].count          += 1;
 
     wr_cnt_d += 1;
@@ -466,19 +467,20 @@ always_comb begin
   ///////////////////////
 
   axi_req_o.w = axi_req_i.w;
-  axi_req_o.w.last = 1'b0;
+  axi_req_o.w.last = !wr_tracker_empty && (wr_commit_len_q == wr_track_q[wr_commit_pnt_q].len);
 
   if (axi_req_i.w_valid && axi_resp_o.w_ready) begin
     wr_commit_len_d += 1;
     // If received all write packets for the request
-    if (wr_commit_len_q == wr_track_d[wr_commit_pnt_q].len) begin
+    if (axi_req_o.w.last) begin
       // Update commit pnt & len
       wr_commit_len_d = '0;
       wr_commit_pnt_d = (wr_commit_pnt_q == NumTrackers-1) ? 0 : wr_commit_pnt_q + 1;
       wr_cnt_d -= 1;
-      axi_req_o.w.last = 1'b1;
     end
-    
+  end
+
+  if (axi_req_o.w_valid) begin
     // Set the strobe and data according to the address
     if (wr_track_q[wr_commit_pnt_q].op inside {VSXE, VSSE}) begin
       automatic axi_addr_t addr = wr_track_q[wr_commit_pnt_q].addr;
@@ -510,7 +512,7 @@ always_comb begin
       axi_req_o.w.data = '0;
       // Set the strb according to the vector length and element width
       for (int i = 0; i < AxiDataWidth/8; i++) begin
-        if (i < cluster_metadata_i.vl && (i * (1 << int'(wr_track_q[wr_commit_pnt_q].vew)) < AxiDataWidth/8)) begin
+        if (i < wr_track_q[wr_commit_pnt_q].vl && (i * (1 << int'(wr_track_q[wr_commit_pnt_q].vew)) < AxiDataWidth/8)) begin
           unique case (wr_track_q[wr_commit_pnt_q].vew)
             EW8:  begin 
               axi_req_o.w.strb[i]         = axi_req_i.w.strb[i];
