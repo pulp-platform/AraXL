@@ -344,6 +344,26 @@ void TEST_CASE5(void) {
            0x4020000000000000);
 }
 
+// Independent reductions can have packets in flight at the same time.
+void test_back_to_back(int case_num, int vl) {
+  const float one = 1.0f, two = 2.0f;
+  float first, second;
+
+  VSET(vl, e32, m1);
+  asm volatile("vmv.v.i v16, 0\n\t"
+               "vmv.v.i v24, 0\n\t"
+               "vfmv.v.f v28, %2\n\t"
+               "vfmv.v.f v30, %3\n\t"
+               "vfredusum.vs v16, v28, v16\n\t"
+               "vfredusum.vs v24, v30, v24\n\t"
+               "vfmv.f.s %0, v16\n\t"
+               "vfmv.f.s %1, v24"
+               : "=f"(first), "=f"(second) : "f"(one), "f"(two));
+  printf("Checking the results of the test case %d:\n", case_num);
+  FCMP(case_num, first, (float)vl);
+  FCMP(case_num, second, 2.0f * vl);
+}
+
 int main(void) {
   INIT_CHECK();
   enable_vec();
@@ -354,6 +374,8 @@ int main(void) {
   TEST_CASE3();
   TEST_CASE4();
   // TEST_CASE5();
+  test_back_to_back(18, 28);
+  test_back_to_back(19, 32);
 
   EXIT_CHECK();
 }

@@ -460,6 +460,21 @@ package ara_pkg;
     logic is_reshuffle;
   } pe_req_t;
 
+  // The slide unit uses the same source length as the lane operand requester.
+  function automatic vlen_t slidedown_lane_vl(pe_req_t req, int nr_lanes, int nr_clusters,
+                                             id_cluster_t cluster_id);
+    automatic int elements_per_lane_word = ELENB >> req.eew_vs2;
+    automatic int elements = req.vl;
+    automatic logic extra_cluster_word = 1'b0;
+    if (!req.use_scalar_op) begin
+      elements += int'(req.stride & elen_t'(nr_lanes * elements_per_lane_word - 1));
+      elements += (req.vl % nr_lanes == 0);
+      extra_cluster_word = req.is_non_mul_cl &&
+        (req.vl_cluster % (nr_lanes * nr_clusters) < (cluster_id + 1) * nr_lanes);
+    end
+    return vlen_t'((elements + nr_lanes - 1) / nr_lanes + extra_cluster_word);
+  endfunction
+
   typedef struct packed {
     // Each set bit indicates that the corresponding vector loop has finished execution
     logic [NrVInsn-1:0] vinsn_done;

@@ -27,11 +27,11 @@ module reshuffle_dispatcher_tb;
     .load_complete_i(1'b0), .store_complete_i(1'b0),
     .rs_load_complete_i(1'b0), .store_pending_i(1'b0));
 
-  function automatic logic [31:0] vle(input vew_e width);
+  function automatic logic [31:0] vle(input vew_e width, input logic [4:0] vd = 16);
     logic [31:0] funct3;
     funct3 = width == EW8 ? 0 : 32'(width) + 4;
-    // vm=1, rs1=x1, vd=v16, unit-stride load.
-    return (32'b1 << 25) | (32'b1 << 15) | (funct3 << 12) | (16 << 7) | 7;
+    // vm=1, rs1=x1, unit-stride load.
+    return (32'b1 << 25) | (32'b1 << 15) | (funct3 << 12) | (32'(vd) << 7) | 7;
   endfunction
 
   task automatic configure(input int vl, input vew_e width);
@@ -46,6 +46,38 @@ module reshuffle_dispatcher_tb;
     if (!resp.req_ready || resp.error || resp.result != 64'(vl))
       $fatal(1, "Configuration failed VL=%0d EW=%0d", vl, width);
     @(posedge clk);
+    @(negedge clk);
+    req.req_valid = 0;
+  endtask
+
+  task automatic check_float_scalar_move();
+    rst_n = 0;
+    req = '0;
+    backend_resp_valid = 0;
+    log_clusters = num_cluster_t'(1);
+    cluster_id = '0;
+    repeat (2) @(negedge clk);
+    rst_n = 1;
+
+    configure(8, EW8);
+    req.insn.instr = vle(EW8, 0);
+    req.req_valid = 1;
+    @(posedge clk);
+    @(negedge clk);
+    backend_resp_valid = 1;
+    @(posedge clk);
+    @(negedge clk);
+    backend_resp_valid = 0;
+    req.req_valid = 0;
+
+    configure(8, EW64);
+    // vfmv.v.f v16, f0. The instruction encodes zero in its unused vs2 field.
+    req.insn.instr = 32'h5e005857;
+    req.req_valid = 1;
+    #1;
+    if (!resp.req_ready || resp.error || dut.reshuffle_req_d != 0 ||
+        dut.ara_req_d.use_vs2 || !dut.ara_req_d.use_scalar_op)
+      $fatal(1, "vfmv.v.f requested a vector source or reshuffle");
     @(negedge clk);
     req.req_valid = 0;
   endtask
@@ -88,6 +120,9 @@ module reshuffle_dispatcher_tb;
     if (resp.error || dut.reshuffle_req_d[0] != expect_reshuffle)
       $fatal(1, "C=%0d cluster=%0d EW=%0d VL=%0d: expected reshuffle=%0d, got=%0d",
              clusters, cluster, width, vl, expect_reshuffle, dut.reshuffle_req_d[0]);
+    if (expect_reshuffle && (resp.req_ready || resp.load_complete))
+      $fatal(1, "C=%0d cluster=%0d EW=%0d VL=%0d: load completed before reshuffle",
+             clusters, cluster, width, vl);
     // Observe the actual backend operation, including the injected store.
     repeat (2) @(posedge clk);
     @(negedge clk);
@@ -95,6 +130,32 @@ module reshuffle_dispatcher_tb;
         backend_req.op != (expect_reshuffle ? VSE : VLE))
       $fatal(1, "Incorrect backend operation C=%0d cluster=%0d EW=%0d VL=%0d",
              clusters, cluster, width, vl);
+  endtask
+
+  task automatic check_mask_transfer(input int clusters, input int cluster, input bit store);
+    rst_n = 0;
+    req = '0;
+    backend_resp_valid = 0;
+    log_clusters = num_cluster_t'($clog2(clusters));
+    cluster_id = id_cluster_t'(cluster);
+    repeat (2) @(negedge clk);
+    rst_n = 1;
+
+    configure(1, EW8);
+    // vlm.v/vsm.v v0, (x1)
+    req.insn.instr = (32'b1 << 25) | (32'hb << 20) | (32'b1 << 15) |
+                     (store ? 32'h27 : 32'h07);
+    req.req_valid = 1;
+    #1;
+    if (resp.error || dut.ara_req_valid_d != (cluster == 0))
+      $fatal(1, "C=%0d cluster=%0d unexpected mask transfer participation", clusters, cluster);
+    if (cluster == 0 && (!dut.ara_req_d.use_eew1 || dut.ara_req_d.vl != 1 ||
+                         dut.ara_req_d.vl_cluster != 1))
+      $fatal(1, "C=%0d mask transfer lost bit or byte counts", clusters);
+    if (cluster != 0 && (!resp.req_ready || !(store ? resp.store_complete : resp.load_complete)))
+      $fatal(1, "C=%0d cluster=%0d inactive mask transfer did not complete locally", clusters, cluster);
+    @(negedge clk);
+    req.req_valid = 0;
   endtask
 
   initial begin
@@ -106,7 +167,8 @@ module reshuffle_dispatcher_tb;
     log_clusters = '0;
     cluster_id = '0;
     check_case(2, 0, EW64, 127);
-    cases++;
+    check_float_scalar_move();
+    cases += 2;
     for (int clusters = 2; clusters <= 16; clusters *= 2) begin
       for (int ew = 0; ew < 4; ew++) begin
         lengths = '{1, 3, 4, 5, 4*clusters-1, 4*clusters, 4*clusters+1,
@@ -118,6 +180,11 @@ module reshuffle_dispatcher_tb;
             cases++;
           end
         end
+      end
+      for (int c = 0; c < clusters; c++) begin
+        check_mask_transfer(clusters, c, 0);
+        check_mask_transfer(clusters, c, 1);
+        cases += 2;
       end
       $display("RESHUFFLE DISPATCHER PASS C=%0d", clusters);
     end

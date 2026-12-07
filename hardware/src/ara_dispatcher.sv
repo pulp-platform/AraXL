@@ -271,7 +271,6 @@ endfunction
   // In case vl < NrClusters * NrLanes and only up to the lower 4 bits of a byte are stored 
   // an axi_request from the next cluster is also needed to preserve the upper 4 bits in the destination
   // register since store granularity is 8 bits
-  logic preserve_bits;
 
   // Pipeline the VLSU's load and store complete signals, for timing reasons
   logic load_complete_q;
@@ -342,7 +341,6 @@ endfunction
 
     null_vslideup = 1'b0;
     all_participate = 1'b0;
-    preserve_bits   = 1'b0;
 
     is_decoding = 1'b0;
     in_lane_op  = 1'b0;
@@ -3002,7 +3000,10 @@ endfunction
                       // Use scalar operand only for cluster 0
                       ara_req_d.use_scalar_op = (cluster_id_i == 0) ? 1'b1 : 1'b0;
                     end
-                    6'b010111: ara_req_d.op = ara_pkg::VMERGE;
+                    6'b010111: begin
+                      ara_req_d.op      = ara_pkg::VMERGE;
+                      ara_req_d.use_vs2 = !insn.varith_type.vm; // vfmv.v.f has no vector source
+                    end
                     6'b011000: ara_req_d.op = ara_pkg::VMFEQ;
                     6'b011001: ara_req_d.op = ara_pkg::VMFLE;
                     6'b011011: ara_req_d.op = ara_pkg::VMFLT;
@@ -3265,23 +3266,6 @@ endfunction
                     // Keep the global bit count for cluster participation. The
                     // address generator rounds the shared memory length to bytes.
                     ara_req_d.vl_cluster = vl_cluster_q;
-                    ara_req_d.vl       = (vl_q >> 3) + |vl_q[2:0];
-
-                    if ((vl_cluster_q % (8 * NrClusters)) <= NrLanes * NrClusters) begin
-
-                      if (cluster_id_i[0] == 0) begin                   // Even cluster id
-                        if (cluster_id_i * NrLanes < (vl_cluster_q % (NrClusters * NrLanes)) && (vl_cluster_q % (NrClusters * NrLanes)) <= ((cluster_id_i+1) * NrLanes)) begin
-                          preserve_bits      = 1'b1;
-                          ara_req_d.vl       += 1;
-                        end
-                      end else begin                                    // Uneven cluster id
-                        if ((cluster_id_i-1) * NrLanes < (vl_cluster_q % (NrClusters * NrLanes)) && (vl_cluster_q % (NrClusters * NrLanes)) <= ((cluster_id_i+1) * NrLanes)) begin
-                          preserve_bits      = 1'b1;
-                          ara_req_d.vl       += 1;
-                        end
-                      end
-                    end 
-                    //ara_req_d.vl_cluster = (vl_cluster_q >> 3) + |vl_cluster_q[2:0]; 
                     ara_req_d.vtype.vsew = EW8;
                     ara_req_d.use_eew1   = 1'b1;
                   end
@@ -3499,24 +3483,6 @@ endfunction
                     ara_req_d.vl         = (vl_q >> 3) + |vl_q[2:0];
                     // Keep the global bit count, as for mask loads above.
                     ara_req_d.vl_cluster = vl_cluster_q;
-                    // additional clusters also need to store data to ensure bits are preserved in the destination register
-                    ara_req_d.vl       = (vl_q >> 3) + |vl_q[2:0];
-                    if ((vl_cluster_q % (8 * NrClusters)) <= NrLanes * NrClusters) begin
-
-                      if (cluster_id_i[0] == 0) begin                   // Even cluster id
-                        if (cluster_id_i * NrLanes < (vl_cluster_q % (NrClusters * NrLanes)) && (vl_cluster_q % (NrClusters * NrLanes)) <= ((cluster_id_i+1) * NrLanes)) begin
-                          preserve_bits      = 1'b1;
-                          //ara_req_d.vl       += 1;
-                        end
-                      end else begin                                    // Uneven cluster id
-                        if ((cluster_id_i-1) * NrLanes < (vl_cluster_q % (NrClusters * NrLanes)) && (vl_cluster_q % (NrClusters * NrLanes)) <= ((cluster_id_i+1) * NrLanes)) begin
-                          preserve_bits      = 1'b1;
-                          ara_req_d.vl       += 1;
-                        end
-                      end
-
-                    end 
-                    //ara_req_d.vl_cluster = (vl_cluster_q >> 3) + |vl_cluster_q[2:0]; 
                     ara_req_d.vtype.vsew = EW8;
                     ara_req_d.use_eew1   = 1'b1;
                   end
@@ -3838,6 +3804,9 @@ endfunction
       // This operation is costly when occurs, so avoid it if possible
       if (ara_req_valid_d && !acc_resp_o.error) begin
         automatic rvv_instruction_t insn = rvv_instruction_t'(acc_req_i.insn.instr);
+        // Mask results are stored as packed bits in the EW8 layout.
+        automatic vew_e vd_eew = (ara_req_d.op inside
+          {[VMFEQ:VMSGTU], [VMSGT:VMSBC], [VMANDNOT:VMXNOR]}) ? EW8 : ara_req_d.vtype.vsew;
 
         // Is the instruction an in-lane one and could it be subject to reshuffling?
         in_lane_op = ara_req_d.op inside {[VADD:VMERGE]} || ara_req_d.op inside {[VREDSUM:VMSBC]} ||
@@ -3847,15 +3816,15 @@ endfunction
         // Optimization: reshuffle vd only if we are not overwriting the whole vector register!
         reshuffle_req_d = {ara_req_d.use_vs1 && (ara_req_d.eew_vs1    != eew_q[ara_req_d.vs1]) && eew_valid_q[ara_req_d.vs1] && in_lane_op,
                            ara_req_d.use_vs2 && (ara_req_d.eew_vs2    != eew_q[ara_req_d.vs2]) && eew_valid_q[ara_req_d.vs2] && in_lane_op,
-                           ara_req_d.use_vd  && (ara_req_d.vtype.vsew != eew_q[ara_req_d.vd ]) && eew_valid_q[ara_req_d.vd ] &&
-                           vl_cluster_q != ((VLENB >> ara_req_d.vtype.vsew) << num_clusters_i)};
+                           ara_req_d.use_vd  && (vd_eew != eew_q[ara_req_d.vd]) && eew_valid_q[ara_req_d.vd] &&
+                           vl_cluster_q != ((VLENB >> vd_eew) << num_clusters_i)};
         
         // Prepare the information to reshuffle the vector registers during the next cycles
         // Reshuffle in the following order: vd, v2, v1. The order is arbitrary.
         unique casez (reshuffle_req_d)
           3'b??1: begin
             eew_old_buffer_d = eew_q[insn.vmem_type.rd];
-            eew_new_buffer_d = ara_req_d.vtype.vsew;
+            eew_new_buffer_d = vd_eew;
             vs_buffer_d      = insn.varith_type.rd;
           end
           3'b?10: begin
@@ -3945,8 +3914,8 @@ endfunction
 
     // Any valid non-config instruction is a NOP if vl == 0, with some exceptions,
     // e.g. whole vector memory operations / whole vector register move
-    if (is_decoding && ((vl_q == '0 && !all_participate && !preserve_bits) || null_vslideup) && !is_config &&
-      !ignore_zero_vl_check && !acc_resp_o.error) begin
+    if (is_decoding && ((vl_q == '0 && !all_participate) || null_vslideup) && !is_config &&
+      !ignore_zero_vl_check && !acc_resp_o.error && !(|reshuffle_req_d)) begin
       // If we are acknowledging a memory operation, we must tell Ariane that the memory
       // operation was resolved (to decrement its pending load/store counter)
       // This can collide with the same signal from the vector load/store unit, so we must
