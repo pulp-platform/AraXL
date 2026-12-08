@@ -378,7 +378,6 @@ jobs:
     - name: Compile Verilated model of Ara
       run: |
         sudo apt-get install libelf-dev
-        make -C hardware apply-patches
         config=${{ matrix.ara_config }} nr_clusters=${{ matrix.cluster_config }} make -C hardware verilate
     - name: Tar Verilated model of Ara
       run: tar -cvf ara.tar hardware/build/verilator hardware/bender

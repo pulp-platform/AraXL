@@ -87,12 +87,8 @@ The number of such 4-lane clusters can be configured by setting `nr_clusters` ma
  
 ### 64-lane AraXL configuration
 
-To run the 64 lane configuration i.e. `nr_clusters=16` an additional patch to the AXI dependency is necessary to allow a 2048-bit AXI data width
-
-```bash
-cd hardware/deps/axi
-git apply ../../../patches/AraXL-64L.patch
-```
+The 64-lane configuration (`nr_clusters=16`) requires a patch to the AXI dependency
+to allow a 2048-bit AXI data width. `make checkout` in `hardware/` already applies this patch.
 
 ## Software
 
@@ -146,19 +142,8 @@ cd hardware
 # Install Bender and checkout all the IPs
 make checkout
 ```
-
-### Patches (only once!)
-
-Note: this step is required only once, and needs to be repeated ONLY if the IP hardware dependencies are deleted and checked out again.
-
-Some of the IPs need to be patched to work with Verilator.
-
-```bash
-# Go to the hardware folder
-cd hardware
-# Apply the patches (only need to run this once)
-make apply-patches
-```
+Some of the IPs need to be patched to work with Verilator. Also, 64-lane AraXL requires a patch for AXI.
+`make checkout` applies the necessary patches.
 
 ### Simulation
 

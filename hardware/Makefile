@@ -153,7 +153,7 @@ all: compile
 $(buildpath):
 	mkdir -p $(buildpath)
 
-.PHONY: bender update
+.PHONY: bender update checkout
 # Bender
 bender: $(BENDER)
 $(BENDER):
@@ -168,11 +168,9 @@ update: $(BENDER) $(ROOT_DIR)/../Bender.yml
 
 checkout: $(BENDER)
 	$(BENDER) checkout
-
-# Patches
-.PHONY: apply-patches
-apply-patches: patches
-	cd deps/tech_cells_generic && git apply ../../patches/0001-tech-cells-generic-sram.patch
+	echo "Applying patches..."
+	git -C "$(ROOT_DIR)/deps/axi" apply "$(ARA_DIR)/patches/AraXL-64L.patch"
+	git -C "$(ROOT_DIR)/deps/tech_cells_generic" apply "$(ARA_DIR)/hardware/patches/0001-tech-cells-generic-sram.patch"
 
 # Library
 .PHONY: lib
