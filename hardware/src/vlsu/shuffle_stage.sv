@@ -162,6 +162,8 @@ endfunction
 cluster_bitmask_t buf_sel_d, buf_sel_q;
 logic cluster_sel_d, cluster_sel_q;
 logic cluster_buf_ready, cluster_buf_valid;
+cluster_bitmask_t wr_buf_last_d, wr_buf_last_q;
+localparam int unsigned ElementsPerBuffer = ClusterAxiDataWidth / $bits(elen_t);
 
 pnt_t [NumStages-1:0] wr_issue_pnt_d, wr_issue_pnt_q;
 pnt_t [NumStages-1:0] rd_issue_pnt_d, rd_issue_pnt_q;
@@ -492,21 +494,30 @@ end
 logic   [NumBuffers-1:0] [NrClusters-1:0] wr_buf_valid, wr_buf_ready;
 logic   [NumBuffers-1:0] [NrClusters-1:0] wr_buf_valid_in, wr_buf_ready_in;
 
+logic [NumBuffers-1:0][NrClusters-1:0] wr_buf_needed;
 stage_w_t wr_arb_data_in;
 stage_w_t [NumBuffers-1:0] wr_arb_data;
 
 for (genvar c=0; c<NrClusters; c++) begin
+  logic accept_input, spill_ready;
+
+  // A cluster may present the next store before its peers finish this one.
+  // accept_input indicates whether the next store from the cluster can be handled
+  assign accept_input = !wr_cluster_status_completed[c] && !wr_buf_last_q[c];
+  assign axi_wr_buffer_ready[c] = accept_input && spill_ready;
+
   stream_demux #(
     .N_OUP(2)
   ) i_demux_wr_spill (
-    .inp_valid_i   (axi_wr_buffer_valid[c]                        ),
-    .inp_ready_o   (axi_wr_buffer_ready[c]                        ),
+    .inp_valid_i   (axi_wr_buffer_valid[c] && accept_input        ),
+    .inp_ready_o   (spill_ready                                   ),
     .oup_sel_i     (buf_sel_q[c]                                  ),
     .oup_valid_o   ({wr_buf_valid_in[1][c], wr_buf_valid_in[0][c]}),
     .oup_ready_i   ({wr_buf_ready_in[1][c], wr_buf_ready_in[0][c]})
   );
 
   for (genvar b=0; b<NumBuffers; b++) begin
+    assign wr_buf_needed[b][c] = wr_tracker_q[wr_issue_pnt_q[0]].vl[c] > b * ElementsPerBuffer;
     spill_register #(
       .T(axi_w_t)
     ) i_wr_spill_reg (
@@ -580,6 +591,7 @@ always_ff @(posedge clk_i or negedge rst_ni) begin
     wrbuf_full_q       <= '0;
     wrbuf_be_q         <= '0;
     buf_sel_q          <= '0;
+    wr_buf_last_q      <= '0;
     cluster_sel_q      <= '0;
   end else begin
     // R
@@ -596,6 +608,7 @@ always_ff @(posedge clk_i or negedge rst_ni) begin
     wrbuf_full_q       <= wrbuf_full;
     wrbuf_be_q         <= wrbuf_be_d;
     buf_sel_q          <= buf_sel_d;
+    wr_buf_last_q      <= wr_buf_last_d;
     cluster_sel_q      <= cluster_sel_d;
   end
 end
@@ -968,10 +981,11 @@ always_comb begin
   wrbuf_full    = wrbuf_full_q;
   wrbuf_be_d    = wrbuf_be_q;
 
-  cluster_buf_ready = 1'b1;
+  cluster_buf_ready = &wr_buf_ready_o;
   cluster_buf_valid = 1'b1;
 
   buf_sel_d = buf_sel_q;
+  wr_buf_last_d = wr_buf_last_q;
   cluster_sel_d = cluster_sel_q;
 
   wr_buf_ready = '0;
@@ -988,74 +1002,53 @@ always_comb begin
   
       ///// 64b precision     /////
 
-      // switch spill buffer on valid handshake
-      for (int c=0; c<NrClusters; c++) begin
-        if (axi_wr_buffer_valid[c] & axi_wr_buffer_ready[c]) begin
-          buf_sel_d[c] = ~buf_sel_q[c];
-          if (axi_req_i[c].w.last) begin
-            buf_sel_d[c] = '0;
+      for (int c = 0; c < NrClusters; c++) begin
+        if (axi_wr_buffer_valid[c] && axi_wr_buffer_ready[c]) begin
+          wr_buf_last_d[c] = axi_req_i[c].w.last;
+          buf_sel_d[c] = !axi_req_i[c].w.last && !buf_sel_q[c];
+        end
+      end
+
+      // Each selected cluster supplies two adjacent output slices. Leave unused
+      // tail slices zero, including their byte strobes, and keep their buffers queued.
+      for (int c = 0; c < NrClusters; c++) begin
+        if (c / ClustersPerBuffer == cluster_sel_q) begin
+          for (int b = 0; b < NumBuffers; b++) begin
+            if (wr_buf_needed[b][c]) begin
+              cluster_buf_valid &= wr_buf_valid[b][c];
+              wr_buf_data_o[(c % ClustersPerBuffer) * NumBuffers + b] = wr_arb_data[b][c];
+            end
           end
         end
       end
 
-      // Check valid handshake
-      for (int c=0; c<NrClusters/2; c++) begin
-        for (int b=0; b<NumBuffers; b++) begin
-          automatic int unsigned cluster_in = cluster_sel_q * (NrClusters/2) + c;
-          automatic int unsigned cluster_out = c * 2 + b;
-          cluster_buf_ready &= wr_buf_ready_o[cluster_out];
-          cluster_buf_valid &= (wr_buf_valid[b][cluster_in]) || 
-                               (wr_buf_valid[0][cluster_in] && (wr_tracker_q[wr_issue_pnt_q[0]].vl[cluster_in] <= 2)) || 
-                               (wr_cluster_status_completed[cluster_in]);
-          wr_buf_data_o[cluster_out] = wr_arb_data[b][cluster_in];
-        end
-      end
-
-      // Edge cases where vector length is not same across clusters
-      if (cluster_buf_ready & cluster_buf_valid) begin
+      if (cluster_buf_valid && cluster_buf_ready) begin
+        wr_buf_data_valid = '1;
         cluster_sel_d = ~cluster_sel_q;
-        for (int c=0; c<NrClusters/2; c++) begin
-          for (int b=0; b<NumBuffers; b++) begin
-            automatic int unsigned cluster_in = cluster_sel_q * (NrClusters/2) + c;
-            automatic int unsigned other_cluster_in = (~cluster_sel_q) * (NrClusters/2) + c;
-            automatic int unsigned cluster_out = c * 2 + b;
-            automatic int vl = wr_tracker_q[wr_issue_pnt_q[0]].vl[cluster_in];
-            // If vl<=2 ack only one buffer of a cluster
-            if (vl <= 2) begin
-              wr_buf_ready[0][cluster_in] = 1'b1;
-            end else begin
-              wr_buf_ready[b][cluster_in] = 1'b1;
+        for (int c = 0; c < NrClusters; c++) begin
+          if (c / ClustersPerBuffer == cluster_sel_q) begin
+            for (int b = 0; b < NumBuffers; b++) begin
+              wr_buf_ready[b][c] = wr_buf_needed[b][c];
             end
-            wr_buf_data_valid[cluster_out] = 1'b1;
+            if (wr_tracker_q[wr_issue_pnt_q[0]].vl[c] > NrLanes) begin
+              wr_tracker_d[wr_issue_pnt_q[0]].vl[c] -= NrLanes;
+            end else begin
+              wr_tracker_d[wr_issue_pnt_q[0]].vl[c] = '0;
+              wr_cluster_completed_d[c] = 1'b1;
+            end
           end
         end
-      end
 
-      // Update tracker and reset if instruction completed
-      if (cluster_buf_valid & cluster_buf_ready) begin
-        for (int c=0; c < (NrClusters/NumBuffers); c++) begin
-          automatic int unsigned cluster_in = cluster_sel_q * (NrClusters/2) + c;
-          if (wr_tracker_q[wr_issue_pnt_q[0]].vl[cluster_in] > NrLanes) begin
-            wr_tracker_d[wr_issue_pnt_q[0]].vl[cluster_in] -= NrLanes;
-          end else begin
-            wr_tracker_d[wr_issue_pnt_q[0]].vl[cluster_in] = '0;
-            wr_cluster_completed_d[cluster_in] = 1'b1;
-            
-            if (wr_cluster_completed_d == '1) begin
-              wr_cluster_completed_d = '0;
-              wr_buf_data_o[0].last = 1'b1;
-              
-              // start again from cluster-0
-              cluster_sel_d = '0;
-
-              for (int s=0; s < NumStages ; s++) begin
-                wr_issue_pnt_d[s] = (wr_issue_pnt_q[s] == NumTrackers-1) ? '0 : wr_issue_pnt_q[s] + 1;
-                wr_tracker_d[wr_issue_pnt_q[s]].shuffle_en = '0;
-                wr_tracker_d[wr_issue_pnt_q[s]].datapath = SHUFFLE;
-              end
-              wr_cnt_d -= 1'b1;
-            end
+        if (&wr_cluster_completed_d) begin
+          wr_buf_data_o[0].last = 1'b1;
+          wr_buf_last_d = '0;
+          cluster_sel_d = '0;
+          for (int s = 0; s < NumStages; s++) begin
+            wr_issue_pnt_d[s] = (wr_issue_pnt_q[s] == NumTrackers-1) ? '0 : wr_issue_pnt_q[s] + 1;
+            wr_tracker_d[wr_issue_pnt_q[s]].shuffle_en = '0;
+            wr_tracker_d[wr_issue_pnt_q[s]].datapath = SHUFFLE;
           end
+          wr_cnt_d -= 1'b1;
         end
       end
     end else begin
@@ -1167,7 +1160,9 @@ for (genvar c=0; c < NrClusters; c++) begin
       rd_tracker_q[rd_issue_pnt_q[NumStages-1]].vl[c] == 0;
 
   // Writes
-  assign w_data_in[0][c] =  axi_req_i[c].w_valid ? axi_req_i[c].w : '0;
+  // The join uses a dummy input for completed clusters. Keep that slice
+  // empty even if the cluster is already presenting its next store.
+  assign w_data_in[0][c] = axi_wr_shuffle_valid[c] && !wr_cluster_status_completed[c] ? axi_req_i[c].w : '0;
 
 end
 assign w_ready[NumStages-1] = &w_ready_shuffle; // The Global Ld-St is ready to receive write packets together. Hence using only cluster-0 's w_ready.
