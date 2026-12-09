@@ -215,6 +215,8 @@ ara_tests = vadd \
                vle32 \
                vle64 \
                vluxei \
+               vslideup \
+               vslidedown \
                vslide1up \
                vslide1down \
                vredsum \
