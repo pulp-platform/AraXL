@@ -58,6 +58,8 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
   logic en_sync_mask_d, en_sync_mask_q;
 
   pe_req_t pe_req;
+  vlen_t slide_prefix_elements;
+  assign slide_prefix_elements = slide_prefix_lane_elements(pe_req, NrLanes, NrClusters);
   logic    pe_req_valid;
   logic    pe_req_ready;
 
@@ -547,22 +549,25 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
 
           unique case (pe_req.op)
             VSLIDEUP: begin
-              // We need to trim full words from the end of the vector that are not used
-              // as operands by the slide unit.
-              // Since this request goes outside of the lane, we might need to request an
-              // extra operand regardless of whether it is valid in this lane or not.
-              
-              // Find the stride within a given cluster
-              // TODO: To confirm if it works for all slideups
-              automatic vlen_t cluster_stride = (pe_req.stride << pe_req_i.vtype.vsew) >> ($clog2(8*NrLanes) + num_clusters_i);
-              automatic vlen_t num_el = (cluster_stride * NrLanes * 8) >> pe_req_i.vtype.vsew;
-              operand_request_i[SlideAddrGenA].vl =
-              (pe_req.vl - num_el + NrLanes - 1) / NrLanes;
+              operand_request_i[SlideAddrGenA].vl = (pe_req.vl + NrLanes - 1) / NrLanes;
+              if (!pe_req.use_scalar_op) begin
+                // SLDU inserts the skipped words into the operand stream.
+                // The first step starts at vs2[0] and subsequent steps read
+                // the shifted words from vd.
+                operand_request_i[SlideAddrGenA].vl -= slide_prefix_elements;
+                operand_request_i[SlideAddrGenA].vstart =
+                  pe_req.start_generic_slide ? '0 : slide_prefix_elements;
+                operand_request_push[SlideAddrGenA] = pe_req.use_vs2 &&
+                  operand_request_i[SlideAddrGenA].vl != 0;
+              end
             end
             VSLIDEDOWN: begin
-              operand_request_i[SlideAddrGenA].vstart = pe_req.vstart;
+              operand_request_i[SlideAddrGenA].vstart = pe_req.use_scalar_op ? pe_req.vstart :
+                (pe_req.start_generic_slide ? slide_prefix_elements : '0);
               operand_request_i[SlideAddrGenA].vl =
-                slidedown_lane_vl(pe_req, NrLanes, NrClusters, cluster_id_i);
+                slidedown_lane_vl(pe_req, NrLanes, NrClusters);
+              operand_request_push[SlideAddrGenA] = pe_req.use_vs2 &&
+                operand_request_i[SlideAddrGenA].vl != 0;
             end
             default:;
           endcase

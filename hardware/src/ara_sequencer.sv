@@ -355,7 +355,6 @@ module ara_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::i
               tot_slide     : ara_req_i.tot_slide,
               is_stride_np2 : ara_req_i.is_stride_np2,
               start_generic_slide : ara_req_i.start_generic_slide,
-              is_non_mul_cl : ara_req_i.is_non_mul_cl,
               is_mask_instr : ara_req_i.is_mask_instr,
               is_vmsof      : ara_req_i.is_vmsof,
               broadcast     : ara_req_i.broadcast,

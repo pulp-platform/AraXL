@@ -303,6 +303,18 @@ endfunction
 
   logic illegal_insn;
   elen_t vfmvfs_result;
+  rvv_instruction_t slide_insn;
+  elen_t slide_offset, slide_steps;
+  int unsigned slide_vlmax_m1, slide_vlmax;
+
+  assign slide_insn = rvv_instruction_t'(acc_req_i.insn.instr);
+  assign slide_offset = slide_insn.varith_type.func3 == OPIVI ?
+    elen_t'(slide_insn.varith_type.rs1) : acc_req_i.rs1;
+  assign slide_steps = slide_offset &
+    ((elen_t'(1) << slide_word_shift(vtype_q.vsew, NrLanes, NrClusters)) - 1);
+  assign slide_vlmax_m1 = (VLENB << num_clusters_i) >> vtype_q.vsew;
+  assign slide_vlmax = vtype_q.vlmul[2] ?
+    slide_vlmax_m1 >> (8 - int'(vtype_q.vlmul)) : slide_vlmax_m1 << int'(vtype_q.vlmul);
 
   always_comb begin: p_decoder
     // Default values
@@ -967,95 +979,12 @@ endfunction
                   6'b001010: ara_req_d.op = ara_pkg::VOR;
                   6'b001011: ara_req_d.op = ara_pkg::VXOR;
                   6'b001110: begin
-
-                    if (slide1_cnt_q == 1) begin
-                      ara_req_valid_d         = 1'b0;
-                    end else begin
-                      if (acc_req_i.rs1 % (NrLanes * NrClusters) >= 2) begin 
-                        acc_resp_o.req_ready  = 1'b0;
-                        acc_resp_o.resp_valid = 1'b0; 
-                      end 
-                    end
-
-                    ara_req_d.scalar_op     = 0;
+                    ara_req_d.op            = VSLIDEUP;
                     ara_req_d.use_scalar_op = 1'b0;
-                    ara_req_d.op            = ara_pkg::VSLIDEUP;
-                    ara_req_d.stride        = acc_req_i.rs1;
-                    ara_req_d.eew_vs2 = vtype_q.vsew;
-                    // Request will need reshuffling
-                    ara_req_d.scale_vl = 1'b1;
-                    // If stride > vl, the vslideup has no effects
-                    if (|ara_req_d.stride[$bits(ara_req_d.stride)-1:$bits(vl_cluster_q)] ||
-                      (vlen_t'(ara_req_d.stride) >= vl_cluster_q)) null_vslideup = 1'b1; 
-
-                    if (!(acc_req_i.rs1 % (NrLanes * NrClusters)) || acc_req_i.rs1 == 0) begin
-                      ara_req_d.stride      = 0;
-                    end else begin
-                      ara_req_d.stride      = 1;
-                    end
-
-                    // Number of slide-by-1 instructions to achieve generic slide
-                    if (slide1_cnt_q == 0 && null_vslideup == 0) begin
-                      if (ara_req_d.vl == 0) begin
-                        slide1_cnt_d          = 0;
-                      end else if (acc_req_i.rs1 % (NrLanes * NrClusters) >= 2) begin
-                        slide1_cnt_d          = acc_req_i.rs1 % (NrLanes * NrClusters);
-                      end else begin
-                        slide1_cnt_d          = 0; 
-                      end
-                      ara_req_d.start_generic_slide = 1'b1;  
-                    end
-
-                    // Indicates if the total slide amount is a multiple of cluster x lanes or not
-                    ara_req_d.is_non_mul_cl = ara_req_d.vl_cluster % (NrLanes * NrClusters) ? 1 : 0;
-                    ara_req_d.tot_slide = acc_req_i.rs1; 
-
-                    if (slide1_cnt_q != 0) begin
-                      ara_req_d.vstart = NrLanes * (ara_req_d.tot_slide / (NrLanes * NrClusters));
-                      ara_req_d.vs2    = ara_req_d.vd; 
-                    end           
                   end
                   6'b001111: begin
-
-                    if (slide1_cnt_q == 1) begin
-                      ara_req_valid_d         = 1'b0;
-                    end else begin
-                      if (acc_req_i.rs1 % (NrLanes * NrClusters) >= 2) begin 
-                        acc_resp_o.req_ready  = 1'b0;
-                        acc_resp_o.resp_valid = 1'b0; 
-                      end 
-                    end
-
-                    // All clusters need to participate in a generic slidedown
-                    all_participate = 1'b1;
-
-                    ara_req_d.scalar_op     = 0;
+                    ara_req_d.op            = VSLIDEDOWN;
                     ara_req_d.use_scalar_op = 1'b0;
-                    ara_req_d.op            = ara_pkg::VSLIDEDOWN;
-                    if (!(acc_req_i.rs1  % (NrLanes * NrClusters)) || acc_req_i.rs1 == 0) begin
-                      ara_req_d.stride      = 0;
-                    end else begin
-                      ara_req_d.stride      = 1;
-                    end
-                    ara_req_d.eew_vs2       = vtype_q.vsew;
-                    // Request will need reshuffling
-                    ara_req_d.scale_vl      = 1'b1;
-                
-                    // Number of slide-by-1 instructions to achieve generic slide
-                    if (slide1_cnt_q == 0) begin
-                      if (acc_req_i.rs1  % (NrLanes * NrClusters) >= 2) begin
-                        slide1_cnt_d          = acc_req_i.rs1  % (NrLanes * NrClusters);
-                      end else begin
-                        slide1_cnt_d          = 0;
-                      end
-                      ara_req_d.start_generic_slide = 1'b1;
-                      ara_req_d.vstart  = acc_req_i.rs1 / (NrLanes * NrClusters);
-                    end else begin
-                      ara_req_d.vstart = 0;
-                      ara_req_d.vs2    = ara_req_d.vd; 
-                    end
-                    // Indicates if the total slide amount is a multiple of cluster x lanes or not
-                    ara_req_d.is_non_mul_cl = ara_req_d.vl_cluster % (NrLanes * NrClusters) ? 1 : 0;
                   end
                   6'b010000: begin
                     ara_req_d.op = ara_pkg::VADC;
@@ -1244,97 +1173,12 @@ endfunction
                   6'b001010: ara_req_d.op = ara_pkg::VOR;
                   6'b001011: ara_req_d.op = ara_pkg::VXOR;
                   6'b001110: begin
-
-                    if (slide1_cnt_q == 1) begin
-                      ara_req_valid_d         = 1'b0;
-                    end else begin
-                      if (insn.varith_type.rs1 % (NrLanes * NrClusters) >= 2) begin 
-                        acc_resp_o.req_ready  = 1'b0;
-                        acc_resp_o.resp_valid = 1'b0; 
-                      end 
-                    end
-
-                    ara_req_d.scalar_op     = 0;
+                    ara_req_d.op            = VSLIDEUP;
                     ara_req_d.use_scalar_op = 1'b0;
-                    ara_req_d.op            = ara_pkg::VSLIDEUP;
-                    ara_req_d.stride        = {{ELEN{0}}, insn.varith_type.rs1};
-                    ara_req_d.eew_vs2 = vtype_q.vsew;
-                    // Request will need reshuffling
-                    ara_req_d.scale_vl = 1'b1;
-                    // If stride > vl, the vslideup has no effects
-                    if (|ara_req_d.stride[$bits(ara_req_d.stride)-1:$bits(vl_cluster_q)] ||
-                      (vlen_t'(ara_req_d.stride) >= vl_cluster_q)) null_vslideup = 1'b1; 
-
-                    if (!(insn.varith_type.rs1 % (NrLanes * NrClusters)) || insn.varith_type.rs1 == 0) begin
-                      ara_req_d.stride      = 0;
-                    end else begin
-                      ara_req_d.stride      = 1;
-                    end
-
-                    // Number of slide-by-1 instructions to achieve generic slide
-                    if (slide1_cnt_q == 0 && null_vslideup == 0) begin
-                      if (ara_req_d.vl == 0) begin
-                        slide1_cnt_d          = 0;
-                      end else if (insn.varith_type.rs1 % (NrLanes * NrClusters) >= 2) begin
-                        slide1_cnt_d          = insn.varith_type.rs1 % (NrLanes * NrClusters);
-                      end else begin
-                        slide1_cnt_d          = 0; 
-                      end
-                      ara_req_d.start_generic_slide = 1'b1;  
-                    end
-
-                    // Indicates if the total slide amount is a multiple of cluster x lanes or not
-                    ara_req_d.is_non_mul_cl = ara_req_d.vl_cluster % (NrLanes * NrClusters) ? 1 : 0;
-                    ara_req_d.tot_slide = insn.varith_type.rs1; 
-
-                    if (slide1_cnt_q != 0) begin
-                      ara_req_d.vstart = NrLanes * (ara_req_d.tot_slide / (NrLanes * NrClusters));
-                      ara_req_d.vs2    = ara_req_d.vd; 
-                    end 
-
                   end
-                  6'b001111: begin    
-
-                    if (slide1_cnt_q == 1) begin
-                      ara_req_valid_d         = 1'b0;
-                    end else begin
-                      if (insn.varith_type.rs1 % (NrLanes * NrClusters) >= 2) begin 
-                        acc_resp_o.req_ready  = 1'b0;
-                        acc_resp_o.resp_valid = 1'b0; 
-                      end 
-                    end
-
-                    // All clusters need to participate in a generic slidedown
-                    all_participate = 1'b1;
-
-                    ara_req_d.scalar_op     = 0;
+                  6'b001111: begin
+                    ara_req_d.op            = VSLIDEDOWN;
                     ara_req_d.use_scalar_op = 1'b0;
-                    ara_req_d.op            = ara_pkg::VSLIDEDOWN;
-                    if (!(insn.varith_type.rs1 % (NrLanes * NrClusters)) || insn.varith_type.rs1 == 0) begin
-                      ara_req_d.stride      = 0;
-                    end else begin
-                      ara_req_d.stride      = 1;
-                    end
-                    ara_req_d.eew_vs2       = vtype_q.vsew;
-                    // Request will need reshuffling
-                    ara_req_d.scale_vl      = 1'b1;
-                
-                    // Number of slide-by-1 instructions to achieve generic slide
-                    if (slide1_cnt_q == 0) begin
-                      if (insn.varith_type.rs1 % (NrLanes * NrClusters) >= 2) begin
-                        slide1_cnt_d          = insn.varith_type.rs1 % (NrLanes * NrClusters);
-                      end else begin
-                        slide1_cnt_d          = 0;
-                      end
-                      ara_req_d.start_generic_slide = 1'b1;
-                      ara_req_d.vstart  = insn.varith_type.rs1 / (NrLanes * NrClusters);
-                    end else begin
-                      ara_req_d.vstart = 0;
-                      ara_req_d.vs2    = ara_req_d.vd; 
-                    end
-                    // Indicates if the total slide amount is a multiple of cluster x lanes or not
-                    ara_req_d.is_non_mul_cl = ara_req_d.vl_cluster % (NrLanes * NrClusters) ? 1 : 0;
-
                   end
                   6'b010000: begin
                     ara_req_d.op = ara_pkg::VADC;
@@ -3789,6 +3633,45 @@ endfunction
             acc_resp_o.resp_valid = 1'b1;
           end
         endcase
+      end
+
+      if (is_decoding && !illegal_insn && !ara_req_d.use_scalar_op &&
+          ara_req_d.op inside {VSLIDEUP, VSLIDEDOWN}) begin
+        ara_req_d.scalar_op = '0;
+        // An offset of zero copies the source. Slidedown past VLMAX fills
+        // active elements with zeros. Both use the ALU's masked writeback.
+        if (slide_offset == 0 ||
+            (ara_req_d.op == VSLIDEDOWN && slide_offset >= elen_t'(slide_vlmax))) begin
+          ara_req_d.op            = slide_offset == 0 ? VADD : VAND;
+          ara_req_d.use_scalar_op = 1'b1;
+          ara_req_d.is_stride_np2 = 1'b0;
+        end else begin
+          ara_req_d.scale_vl      = 1'b1;
+          ara_req_d.stride        = elen_t'(slide_steps != 0);
+          ara_req_d.tot_slide     = slide_offset;
+          all_participate         = ara_req_d.op == VSLIDEDOWN;
+
+          if (ara_req_d.op == VSLIDEUP) begin
+            null_vslideup       = slide_offset >= elen_t'(vl_cluster_q);
+          end
+
+          if (slide1_cnt_q == 1) begin
+            ara_req_valid_d = 1'b0;
+          end else if (slide_steps >= 2) begin
+            acc_resp_o.req_ready  = 1'b0;
+            acc_resp_o.resp_valid = 1'b0;
+          end
+
+          if (slide1_cnt_q == 0) begin
+            if (!null_vslideup) begin
+              if (slide_steps >= 2 && (all_participate || ara_req_d.vl != 0))
+                slide1_cnt_d = slide_steps;
+              ara_req_d.start_generic_slide = 1'b1;
+            end
+          end else begin
+            ara_req_d.vs2 = ara_req_d.vd;
+          end
+        end
       end
 
       // Check that we have fixed-point support if requested

@@ -301,7 +301,6 @@ package ara_pkg;
     logic is_stride_np2;
     
     logic start_generic_slide;      // indicates that the current slide instruction is the start of a generic slide
-    logic is_non_mul_cl;            // indicates that the vl_cluster is a multiple of cluster x lanes
     logic is_mask_instr;            // indicates if a reduction instruction is part of a mask instruction
     logic is_vmsof;                 // indicates for the xor instruction that a bit must be set due to VMSOF
     logic broadcast;                // vfirst value must be broadcasted from cluster 0 to all other clusters
@@ -419,7 +418,6 @@ package ara_pkg;
     logic is_stride_np2;
 
     logic start_generic_slide;      // indicates that the current slide instruction is the start of a generic slide
-    logic is_non_mul_cl;            // indicates that the vl_cluster is a multiple of cluster x lanes 
     logic is_mask_instr;            // indicates if a reduction instruction is part of a mask instruction
     logic is_vmsof;                 // indicates for the xor instruction that a bit must be set due to VMSOF
     logic broadcast;                // vfirst value must be broadcasted from cluster 0 to all other clusters
@@ -460,19 +458,46 @@ package ara_pkg;
     logic is_reshuffle;
   } pe_req_t;
 
-  // The slide unit uses the same source length as the lane operand requester.
-  function automatic vlen_t slidedown_lane_vl(pe_req_t req, int nr_lanes, int nr_clusters,
-                                             id_cluster_t cluster_id);
-    automatic int elements_per_lane_word = ELENB >> req.eew_vs2;
-    automatic int elements = req.vl;
-    automatic logic extra_cluster_word = 1'b0;
-    if (!req.use_scalar_op) begin
-      elements += int'(req.stride & elen_t'(nr_lanes * elements_per_lane_word - 1));
-      elements += (req.vl % nr_lanes == 0);
-      extra_cluster_word = req.is_non_mul_cl &&
-        (req.vl_cluster % (nr_lanes * nr_clusters) < (cluster_id + 1) * nr_lanes);
-    end
-    return vlen_t'((elements + nr_lanes - 1) / nr_lanes + extra_cluster_word);
+  // A VRF word holds one 64-bit lane word from every lane in every cluster.
+  function automatic int unsigned slide_word_shift(rvv_pkg::vew_e sew, int nr_lanes, int nr_clusters);
+    return $clog2(nr_lanes * nr_clusters) + int'(rvv_pkg::EW64) - int'(sew);
+  endfunction
+
+  function automatic vlen_t slide_prefix_lane_elements(pe_req_t req, int nr_lanes,
+                                                       int nr_clusters);
+    return vlen_t'((req.tot_slide >> slide_word_shift(req.vtype.vsew, nr_lanes, nr_clusters)) <<
+                   (int'(rvv_pkg::EW64) - int'(req.vtype.vsew)));
+  endfunction
+
+  // Extend every cluster by the same number of rounds so later slide-by-one
+  // operations can still read the elements that enter the destination tail.
+  function automatic vlen_t slidedown_padded_vl(pe_req_t req, int nr_lanes, int nr_clusters);
+    int unsigned round_elements, replay_steps, active_rounds, extra_rounds;
+    round_elements = nr_lanes * nr_clusters;
+    replay_steps = int'(req.tot_slide &
+      ((elen_t'(1) << slide_word_shift(req.vtype.vsew, nr_lanes, nr_clusters)) - 1));
+    active_rounds = (int'(req.vl_cluster) + round_elements - 1) / round_elements;
+    extra_rounds = replay_steps == 0 ? 1 :
+      (replay_steps + round_elements - 1) / round_elements;
+    return vlen_t'((active_rounds + extra_rounds) * nr_lanes);
+  endfunction
+
+  // The lane requester stops at VLMAX. The SLDU inserts the remaining
+  // padding without reading past the source register group.
+  function automatic vlen_t slidedown_lane_vl(pe_req_t req, int nr_lanes, int nr_clusters);
+    int unsigned vlmax, available, required, source_start;
+    if (req.use_scalar_op)
+      return vlen_t'((int'(req.vl) + nr_lanes - 1) / nr_lanes);
+    vlmax = (VLENB >> req.eew_vs2) / nr_lanes;
+    if (req.vtype.vlmul[2])
+      vlmax >>= 8 - int'(req.vtype.vlmul);
+    else
+      vlmax <<= int'(req.vtype.vlmul);
+    source_start = req.start_generic_slide ?
+      int'(slide_prefix_lane_elements(req, nr_lanes, nr_clusters)) : 0;
+    available = source_start < vlmax ? vlmax - source_start : 0;
+    required = int'(slidedown_padded_vl(req, nr_lanes, nr_clusters)) / nr_lanes;
+    return vlen_t'(available < required ? available : required);
   endfunction
 
   typedef struct packed {
