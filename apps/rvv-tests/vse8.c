@@ -4,7 +4,7 @@
 #include "long_array.h"
 #include "vector_macros.h"
 
-#define AXI_DWIDTH 128
+#define AXI_DWIDTH 4 * NR_LANES * NR_CLUSTERS
 void mtvec_handler(void) {
   asm volatile("csrr t0, mcause"); // Read mcause
 
@@ -112,7 +112,7 @@ void TEST_CASE3(void) {
   VSET(16, e8, m1);
   VLOAD_8(v3, 0xe0, 0xd3, 0x40, 0xd1, 0x84, 0x48, 0x89, 0x88, 0x88, 0xae, 0x08,
           0x91, 0x02, 0x59, 0x11, 0x89);
-  VLOAD_8(v0, 0xFF, 0xFF);
+  VLOAD_MASK_8(v0, 0xFF, 0xFF);
   asm volatile("vse8.v v3, (%0), v0.t" ::"r"(ALIGNED_I8));
   VCLEAR(v3);
   VVCMP_U8(3, ALIGNED_I8, 0xe0, 0xd3, 0x40, 0xd1, 0x84, 0x48, 0x89, 0x88, 0x88,
@@ -126,7 +126,7 @@ void TEST_CASE4(void) {
   VCLEAR(v3);
   VLOAD_8(v3, 0xe0, 0xd3, 0x40, 0xd1, 0x84, 0x48, 0x89, 0x88, 0x88, 0xae, 0x08,
           0x91, 0x02, 0x59, 0x11, 0x89);
-  VLOAD_8(v0, 0x00, 0x00);
+  VLOAD_MASK_8(v0, 0x00, 0x00);
   asm volatile("vse8.v v3, (%0), v0.t" ::"r"(ALIGNED_I8));
   VCLEAR(v3);
   VVCMP_U8(4, ALIGNED_I8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
@@ -140,7 +140,7 @@ void TEST_CASE5(void) {
   VCLEAR(v3);
   VLOAD_8(v3, 0xe0, 0xd3, 0x40, 0xd1, 0x84, 0x48, 0x89, 0x88, 0x88, 0xae, 0x08,
           0x91, 0x02, 0x59, 0x11, 0x89);
-  VLOAD_8(v0, 0xAA, 0xAA);
+  VLOAD_MASK_8(v0, 0xAA, 0xAA);
   asm volatile("vse8.v v3, (%0), v0.t" ::"r"(ALIGNED_I8));
   VCLEAR(v3);
   VVCMP_U8(5, ALIGNED_I8, 1, 0xd3, 3, 0xd1, 5, 0x48, 7, 0x88, 9, 0xae, 11, 0x91,
@@ -155,7 +155,7 @@ void TEST_CASE6(void) {
   VLOAD_8(v4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
   asm volatile("vse8.v v4, (%0)" ::"r"(ALIGNED_I8));
   VCLEAR(v4);
-  VLOAD_8(v0, 0xAA, 0xAA);
+  VLOAD_MASK_8(v0, 0xAA, 0xAA);
   VLOAD_8(v4, 0xe0, 0xd3, 0x40, 0xd1, 0x84, 0x48, 0x89, 0x88, 0x88, 0xae, 0x08,
           0x91, 0x02, 0x59, 0x11, 0x89);
   __asm__ volatile("vsetivli %[A], 12, e8, m1, ta, ma" : [A] "=r"(avl));
@@ -172,7 +172,7 @@ void TEST_CASE7(void) {
   VLOAD_8(v4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
   asm volatile("vse8.v v4, (%0)" ::"r"(ALIGNED_I8));
   VCLEAR(v4);
-  VLOAD_8(v0, 0xAA, 0xAA);
+  VLOAD_MASK_8(v0, 0xAA, 0xAA);
   VLOAD_8(v4, 0xe0, 0xd3, 0x40, 0xd1, 0x84, 0x48, 0x89, 0x88, 0x88, 0xae, 0x08,
           0x91, 0x02, 0x59, 0x11, 0x89);
   __asm__ volatile("vsetivli %[A], 12, e8, m1, ta, mu" : [A] "=r"(avl));
@@ -189,7 +189,7 @@ void TEST_CASE8(void) {
   VLOAD_8(v4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
   asm volatile("vse8.v v4, (%0)" ::"r"(ALIGNED_I8));
   VCLEAR(v4);
-  VLOAD_8(v0, 0xAA, 0xAA);
+  VLOAD_MASK_8(v0, 0xAA, 0xAA);
   VLOAD_8(v4, 0xe0, 0xd3, 0x40, 0xd1, 0x84, 0x48, 0x89, 0x88, 0x88, 0xae, 0x08,
           0x91, 0x02, 0x59, 0x11, 0x89);
   __asm__ volatile("vsetivli %[A], 12, e8, m1, tu, ma" : [A] "=r"(avl));
@@ -206,7 +206,7 @@ void TEST_CASE9(void) {
   VLOAD_8(v4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
   asm volatile("vse8.v v4, (%0)" ::"r"(ALIGNED_I8));
   VCLEAR(v4);
-  VLOAD_8(v0, 0xAA, 0xAA);
+  VLOAD_MASK_8(v0, 0xAA, 0xAA);
   VLOAD_8(v4, 0xe0, 0xd3, 0x40, 0xd1, 0x84, 0x48, 0x89, 0x88, 0x88, 0xae, 0x08,
           0x91, 0x02, 0x59, 0x11, 0x89);
   __asm__ volatile("vsetivli %[A], 12, e8, m1, tu, mu" : [A] "=r"(avl));

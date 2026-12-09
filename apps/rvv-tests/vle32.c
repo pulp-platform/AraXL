@@ -290,32 +290,64 @@ void TEST_CASE19(void) {
 //**** VL regression and misalignment load tests */
 
 // Test cases to load irregular vector lengths and misaligned start address
+// Additionally, stress back-to-back loads and stores
+// Vector register tail element check
 uint32_t res[20][256] __attribute__((aligned(AXI_DWIDTH)));
+uint32_t res_dummy[20][256] __attribute__((aligned(AXI_DWIDTH)));
 void TEST_CASE20(void) {
   printf("Running vl regression tests with misaligned address\n");
-  int avl, vl;
+  const uint32_t sentinel = UINT32_C(0xcafebabe);
   int misalign = 3;
 
   int vl_list[20] = {143, 27, 198, 64, 215, 9, 172, 54, 241, 88,
                       36, 159, 203, 71, 119, 6, 187, 95, 222, 41};
 
   for (int i=0; i<20; i++) {
-    int vl = vl_list[i];
-    printf("vl=%d\n", vl);
+    // initialize res and res_dummy arrays for this iteration
+    for (int j = 0; j < 256; j++) {
+      res[i][j] = sentinel;
+      res_dummy[i][j] = sentinel;
+    }
 
-    asm volatile("vsetvli %0, %1, e32, m8, ta, ma" : "=r"(avl) : "r"(vl));
-    asm volatile("vle32.v v8, (%0)"::"r"(&LONG_I32[misalign]));
-    asm volatile("vse32.v v8, (%0)"::"r"(res[i]));
+    unsigned long vl = vl_list[i], wide_vl;
+    printf("vl=%lu\n", vl);
 
-    for (int idx=0; idx<vl; idx++) {
-      if (res[i][idx]!=LONG_I32[idx+misalign]) {
-        printf("Index error at idx:%d expected:%d got:%d\n",idx,LONG_I32[idx+misalign],res[i][idx]);
+    asm volatile("vsetvli %0, %1, e32, m8, ta, ma" : "=r"(wide_vl) : "r"(256));
+    asm volatile("vmv.v.i v16, 7");
+
+    asm volatile("vsetvli %0, %0, e32, m8, tu, ma" : "+r"(vl));
+    asm volatile("vle32.v v16, (%0)" :: "r"(&LONG_I32[misalign]) : "memory");
+    asm volatile("vle32.v v8, (%0)" :: "r"(&LONG_I32[misalign]) : "memory");
+    asm volatile("vse32.v v16, (%0)" :: "r"(res_dummy[i]) : "memory");
+    asm volatile("vse32.v v8, (%0)" :: "r"(res[i]) : "memory");
+
+    // Load and store checks
+    for (unsigned long idx = 0; idx < 256; ++idx) {
+      uint32_t expected = idx < vl ? LONG_I32[idx + misalign] : sentinel;
+      if (res[i][idx] != expected || res_dummy[i][idx] != expected) {
+        printf("VL %lu, memory index %lu: expected 0x%x, got 0x%x and 0x%x\n",
+               vl, idx, (unsigned int)expected, (unsigned int)res[i][idx],
+               (unsigned int)res_dummy[i][idx]);
+        ++num_failed;
+        return;
+      }
+    }
+
+    // Load tail element check
+    asm volatile("vsetvli zero, %0, e32, m8, ta, ma" :: "r"(wide_vl));
+    asm volatile("vse32.v v16, (%0)" :: "r"(res_dummy[i]) : "memory");
+    for (unsigned long idx = vl; idx < wide_vl; ++idx) {
+      if (res_dummy[i][idx] != 7) {
+        printf("VL %lu, register tail index %lu: expected 7, got %u\n",
+               vl, idx, (unsigned int)res_dummy[i][idx]);
+        ++num_failed;
         return;
       }
     }
 
     printf("PASSED.\n");
   }
+
 }
 
 int main(void) {

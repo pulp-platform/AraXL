@@ -225,4 +225,8 @@ ara_tests = vadd \
                vls \
                vsuxei \
                vss \
-               vreshuffle
+               vreshuffle \
+               vse8 \
+               vse16 \
+               vse32 \
+               vse64
