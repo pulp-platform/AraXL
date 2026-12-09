@@ -4,7 +4,7 @@
 #include "long_array.h"
 #include "vector_macros.h"
 
-#define AXI_DWIDTH 128
+#define AXI_DWIDTH 4 * NR_LANES * NR_CLUSTERS
 void mtvec_handler(void) {
   asm volatile("csrr t0, mcause"); // Read mcause
 
@@ -129,7 +129,7 @@ void TEST_CASE3(void) {
            0x3eeeeeeee33111ae, 0x9013930148815808, 0xab8b914891484891,
            0x9031850931584902, 0x3189759837598759, 0x8319599991911111,
            0x8913984898951989);
-  VLOAD_8(v0, 0xFF, 0xFF);
+  VLOAD_MASK_8(v0, 0xFF, 0xFF);
   asm volatile("vse64.v v3, (%0), v0.t" ::"r"(ALIGNED_I64));
   VCLEAR(v3);
   VVCMP_U64(3, ALIGNED_I64, 0x9fe419208f2e05e0, 0xf9aa71f0c394bbd3,
@@ -151,7 +151,7 @@ void TEST_CASE4(void) {
            0x3eeeeeeee33111ae, 0x9013930148815808, 0xab8b914891484891,
            0x9031850931584902, 0x3189759837598759, 0x8319599991911111,
            0x8913984898951989);
-  VLOAD_8(v0, 0x00, 0x00);
+  VLOAD_MASK_8(v0, 0x00, 0x00);
   asm volatile("vse64.v v3, (%0), v0.t" ::"r"(ALIGNED_I64));
   VCLEAR(v3);
   VVCMP_U64(4, ALIGNED_I64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
@@ -169,7 +169,7 @@ void TEST_CASE5(void) {
            0x3eeeeeeee33111ae, 0x9013930148815808, 0xab8b914891484891,
            0x9031850931584902, 0x3189759837598759, 0x8319599991911111,
            0x8913984898951989);
-  VLOAD_8(v0, 0xAA, 0xAA);
+  VLOAD_MASK_8(v0, 0xAA, 0xAA);
   asm volatile("vse64.v v3, (%0), v0.t" ::"r"(ALIGNED_I64));
   VCLEAR(v3);
   VVCMP_U64(5, ALIGNED_I64, 1, 0xf9aa71f0c394bbd3, 3, 0x99991348a9f38cd1, 5,
@@ -187,7 +187,7 @@ void TEST_CASE6(void) {
   VLOAD_64(v4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
   asm volatile("vse64.v v4, (%0)" ::"r"(ALIGNED_I64));
   VCLEAR(v4);
-  VLOAD_8(v0, 0xAA, 0xAA);
+  VLOAD_MASK_8(v0, 0xAA, 0xAA);
   VLOAD_64(v4, 0x9fe419208f2e05e0, 0xf9aa71f0c394bbd3, 0xa11a9384a7163840,
            0x99991348a9f38cd1, 0x9fa831c7a11a9384, 0x3819759853987548,
            0x1893179501093489, 0x81937598aa819388, 0x1874754791888188,
@@ -209,7 +209,7 @@ void TEST_CASE7(void) {
   VLOAD_64(v4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
   asm volatile("vse64.v v4, (%0)" ::"r"(ALIGNED_I64));
   VCLEAR(v4);
-  VLOAD_8(v0, 0xAA, 0xAA);
+  VLOAD_MASK_8(v0, 0xAA, 0xAA);
   VLOAD_64(v4, 0x9fe419208f2e05e0, 0xf9aa71f0c394bbd3, 0xa11a9384a7163840,
            0x99991348a9f38cd1, 0x9fa831c7a11a9384, 0x3819759853987548,
            0x1893179501093489, 0x81937598aa819388, 0x1874754791888188,
@@ -231,7 +231,7 @@ void TEST_CASE8(void) {
   VLOAD_64(v4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
   asm volatile("vse64.v v4, (%0)" ::"r"(ALIGNED_I64));
   VCLEAR(v4);
-  VLOAD_8(v0, 0xAA, 0xAA);
+  VLOAD_MASK_8(v0, 0xAA, 0xAA);
   VLOAD_64(v4, 0x9fe419208f2e05e0, 0xf9aa71f0c394bbd3, 0xa11a9384a7163840,
            0x99991348a9f38cd1, 0x9fa831c7a11a9384, 0x3819759853987548,
            0x1893179501093489, 0x81937598aa819388, 0x1874754791888188,
@@ -253,7 +253,7 @@ void TEST_CASE9(void) {
   VLOAD_64(v4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
   asm volatile("vse64.v v4, (%0)" ::"r"(ALIGNED_I64));
   VCLEAR(v4);
-  VLOAD_8(v0, 0xAA, 0xAA);
+  VLOAD_MASK_8(v0, 0xAA, 0xAA);
   VLOAD_64(v4, 0x9fe419208f2e05e0, 0xf9aa71f0c394bbd3, 0xa11a9384a7163840,
            0x99991348a9f38cd1, 0x9fa831c7a11a9384, 0x3819759853987548,
            0x1893179501093489, 0x81937598aa819388, 0x1874754791888188,

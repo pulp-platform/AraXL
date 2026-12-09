@@ -30,7 +30,7 @@ module store_transition_case #(parameter int C = 2)(output logic done);
   bit [C-1:0] stalled;
   w_t [C-1:0] held;
   vew_e width;
-  bit indexed_phase, checking;
+  bit indexed_phase, checking, partial_pair;
   int tag;
 
   shuffle_stage #(.NrLanes(Lanes), .NrClusters(C), .ClusterAxiDataWidth(128),
@@ -72,12 +72,17 @@ module store_transition_case #(parameter int C = 2)(output logic done);
               !out_req[c].w.last || out_req[c].w.strb !== strb_t'('1))
             $fatal(1, "C=%0d wrong indexed store c=%0d", C, c);
         end else begin
-          if (received[c] >= Beats || out_req[c].w.strb !== strb_t'('1) ||
-              (c == 0 && out_req[c].w.last != (received[c] == Beats-1)))
+          automatic int beat = received[c] % Beats;
+          automatic bit unused_slice = partial_pair && received[c] == Beats-1 && c != 0;
+          automatic strb_t expected_strb = unused_slice ? '0 : '1;
+          if (received[c] >= (partial_pair ? 2*Beats : Beats) ||
+              out_req[c].w.strb !== expected_strb ||
+              (c == 0 && out_req[c].w.last != (beat == Beats-1)))
             $fatal(1, "C=%0d EW=%0d wrong store length/strobes c=%0d beat=%0d",
                    C, width, c, received[c]);
           for (int b = 0; b < 16; b++)
-            if (out_req[c].w.data[8*b+:8] !== pattern((received[c]*C+c)*16+b))
+            if (!unused_slice &&
+                out_req[c].w.data[8*b+:8] !== pattern((received[c]*C+c)*16+b))
               $fatal(1, "C=%0d EW=%0d wrong data c=%0d beat=%0d byte=%0d",
                      C, width, c, received[c], b);
         end
@@ -87,16 +92,17 @@ module store_transition_case #(parameter int C = 2)(output logic done);
     if (dut.wr_cnt_q > 16) $fatal(1, "write tracker underflow/overflow");
   end
 
-  task automatic address(input bit indexed_store);
+  task automatic address(input bit indexed_store, input bit partial_tail = 0);
     bit [C-1:0] accepted;
     accepted = '0;
     @(negedge clk);
     for (int c = 0; c < C; c++) begin
       aw_meta[c] = '{vew:indexed_store ? EW64 : width,
-        vl:vlen_cluster_t'(indexed_store ? 1 : Beats*16*C/(1 << width)),
+        vl:vlen_cluster_t'(indexed_store ? 1 :
+                          partial_tail ? ((Beats-1)*C+1)*Lanes : Beats*16*C/(1 << width)),
         op:indexed_store ? VSXE : VSE, default:'0};
       req[c].aw.addr = 64'h80001000;
-      req[c].aw.len = indexed_store ? 0 : Beats-1;
+      req[c].aw.len = indexed_store ? 0 : (partial_tail && c != 0) ? Beats-2 : Beats-1;
       req[c].aw.size = indexed_store ? 3 : 4;
       req[c].aw.burst = axi_pkg::BURST_INCR;
       req[c].aw_valid = indexed_store ? c == 0 : c != C-1;
@@ -152,9 +158,43 @@ module store_transition_case #(parameter int C = 2)(output logic done);
     checking = 0;
   endtask
 
+  task automatic run_partial_pair;
+    int sent[C];
+    width = EW32; tag++; indexed_phase = 0; partial_pair = 1; checking = 1; stalled = '0;
+    foreach (received[c]) begin received[c] = 0; sent[c] = 0; end
+    address(0, 1);
+    address(0);
+    for (int cycle = 0; cycle < 300; cycle++) begin
+      for (int c = 0; c < C; c++) begin
+        // Cluster 0 supplies the last round alone. Its peers already present
+        // the next store's first beat with all byte strobes asserted.
+        automatic int first_beats = c == 0 ? Beats : Beats-1;
+        automatic int beat = sent[c] + int'(c != 0 && sent[c] >= first_beats);
+        req[c].w_valid = sent[c] < first_beats+Beats;
+        req[c].w.data = source(c, beat);
+        req[c].w.strb = '1;
+        req[c].w.last = sent[c] == first_beats-1 || sent[c] == first_beats+Beats-1;
+        out_resp[c].w_ready = cycle % 11 >= 5;
+      end
+      @(posedge clk);
+      for (int c = 0; c < C; c++)
+        if (req[c].w_valid && resp[c].w_ready) sent[c]++;
+      @(negedge clk);
+      if (received[0] == 2*Beats) break;
+    end
+    req = '0;
+    for (int c = 0; c < C; c++)
+      if (sent[c] != 2*Beats-int'(c != 0) || received[c] != 2*Beats)
+        $fatal(1, "C=%0d partial pair lost data c=%0d sent=%0d received=%0d",
+               C, c, sent[c], received[c]);
+    if (dut.wr_cnt_q != 0) $fatal(1, "C=%0d partial pair did not retire", C);
+    checking = 0;
+    partial_pair = 0;
+  endtask
+
   initial begin
     done = 0; rst_n = 0; req = '0; out_resp = '0; ar_meta = '0; aw_meta = '0;
-    checking = 0; stalled = '0; tag = 0;
+    checking = 0; partial_pair = 0; stalled = '0; tag = 0;
     repeat (3) @(negedge clk);
     rst_n = 1;
     for (int c = 0; c < C; c++) out_resp[c].aw_ready = 1;
@@ -164,7 +204,8 @@ module store_transition_case #(parameter int C = 2)(output logic done);
         run_case(vew_e'(ew), 0);
         run_case(vew_e'(ew), 1);
       end
-    $display("PASS store transitions: C=%0d, 18 queued store pairs", C);
+    run_partial_pair();
+    $display("PASS store transitions: C=%0d, 19 queued store pairs", C);
     done = 1;
   end
 endmodule
