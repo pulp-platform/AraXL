@@ -11,7 +11,7 @@ INSTALL_DIR := $(abspath $(ROOT_DIR)/../install)
 VERILATOR_INCLUDE := $(INSTALL_DIR)/verilator/share/verilator/include/vltstd
 
 BENDER         := $(ROOT_DIR)/../hardware/bender
-BENDER_VERSION := 0.29.1
+BENDER_VERSION := 0.32.1
 
 # Choose Ara's configuration
 ifndef config
@@ -157,9 +157,12 @@ $(buildpath):
 # Bender
 bender: $(BENDER)
 $(BENDER):
-	@[ -x $(BENDER) ] && echo "Bender already exists." || \
-	curl --proto '=https' --tlsv1.2 https://pulp-platform.github.io/bender/init -sSf | sh	-s -- $(BENDER_VERSION)
-	@echo "$$(./bender --version) available."
+	@set -o pipefail; \
+	curl --proto '=https' --tlsv1.2 -fsSL https://pulp-platform.github.io/bender/init | sh -s -- --local $(BENDER_VERSION)
+	$(BENDER) --version
+
+# A clean checkout has no dependency files until Bender fetches them.
+dep_sources = $(if $(wildcard deps),$(shell find deps -type f))
 
 update: $(BENDER) $(ROOT_DIR)/../Bender.yml
 	rm -rf $(ROOT_DIR)/../hardware/deps/*
@@ -181,7 +184,7 @@ $(buildpath)/$(library):
 # Compilation
 .PHONY: compile
 compile: dpi lib $(buildpath) bender $(buildpath)/compile_$(config).tcl
-$(buildpath)/compile_$(config).tcl: $(config_file) Makefile ../Bender.yml $(shell find src -type f) $(shell find ../config -type f) $(shell find include -type f) $(shell find tb -type f) $(shell find deps -type f)
+$(buildpath)/compile_$(config).tcl: $(config_file) Makefile ../Bender.yml $(shell find src -type f) $(shell find ../config -type f) $(shell find include -type f) $(shell find tb -type f) $(dep_sources)
 	$(BENDER) script vsim --vlog-arg="$(vlog_args)" $(bender_targs_simc) $(bender_defs) > $(buildpath)/compile_$(config).tcl
 	echo "exit" >> $(buildpath)/compile_$(config).tcl
 	cd $(buildpath) && $(questa_cmd) vsim -work $(library) -c -do compile_$(config).tcl
@@ -213,7 +216,7 @@ tests := $(ARA_BINARIES)
 .PHONY: verilate
 verilate: $(buildpath) bender $(veril_library)/V$(veril_top)
 
-$(veril_library)/V$(veril_top): $(config_file) Makefile ../Bender.yml $(shell find src -type f) $(shell find ../config -type f) $(shell find include -type f) $(shell find tb -type f) $(shell find deps -type f)
+$(veril_library)/V$(veril_top): $(config_file) Makefile ../Bender.yml $(shell find src -type f) $(shell find ../config -type f) $(shell find include -type f) $(shell find tb -type f) $(dep_sources)
 	rm -rf $(veril_library); mkdir -p $(veril_library)
 	$(BENDER) script verilator $(bender_targs_veril) $(bender_defs_veril) > $(veril_library)/bender_script_$(config)
 # Verilate the design
