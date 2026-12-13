@@ -480,7 +480,7 @@ always_comb begin
     end
   end
 
-  if (axi_req_o.w_valid) begin
+  if (axi_req_i.w_valid && !wr_tracker_empty) begin
     // Set the strobe and data according to the address
     if (wr_track_q[wr_commit_pnt_q].op inside {VSXE, VSSE}) begin
       automatic axi_addr_t addr = wr_track_q[wr_commit_pnt_q].addr;
