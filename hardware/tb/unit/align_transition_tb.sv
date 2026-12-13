@@ -94,6 +94,51 @@ module align_transition_case #(parameter int C=2, parameter bit STALL=0)(output 
     req.w_valid = 0;
   endtask
 
+  // Check the first accepted W beat, including data already waiting when an
+  // empty tracker accepts its address. A later beat must not repair its mask.
+  task automatic first_strided_word(input vew_e width, input int offset,
+                                    input bit data_before_address);
+    data_t input_data, expected_data;
+    strb_t input_strb, expected_strb;
+    input_data = data_t'(64'h9f87245315434136);
+    input_strb = (strb_t'(1) << (1 << width)) - 1'b1;
+    expected_data = (input_data & ((data_t'(1) << (8 << width)) - 1'b1)) << (8*offset);
+    expected_strb = input_strb << offset;
+    @(negedge clk);
+    out_rsp.w_ready = 1;
+    out_rsp.aw_ready = !data_before_address;
+    aw_meta = '{vew:width, vl:1, op:VSSE, default:'0};
+    req.aw = '{addr:64'h80003000 + addr_t'(offset),
+               size:axi_pkg::size_t'($clog2(WriteBytes)), default:'0};
+    req.aw_valid = 1;
+    req.w = '{data:input_data, strb:input_strb, last:1'b1, default:'0};
+    req.w_valid = data_before_address;
+    if (data_before_address) begin
+      repeat (3) begin
+        @(posedge clk);
+        if (rsp.w_ready || out_req.w_valid)
+          $fatal(1, "C=%0d accepted W before its address entered the empty tracker", C);
+      end
+      @(negedge clk);
+      out_rsp.aw_ready = 1;
+    end
+    do @(posedge clk); while (!rsp.aw_ready);
+    if (out_req.aw.addr !== 64'h80003000)
+      $fatal(1, "C=%0d wrong aligned strided address", C);
+    @(negedge clk);
+    req.aw_valid = 0;
+    aw_meta = '0;
+    req.w_valid = 1;
+    @(posedge clk);
+    if (!rsp.w_ready || !out_req.w_valid || !out_req.w.last ||
+        out_req.w.data !== expected_data || out_req.w.strb !== expected_strb)
+      $fatal(1, "C=%0d EW=%0d early=%0d wrong first strided W: data=%h strb=%h expected=%h/%h",
+             C, width, data_before_address, out_req.w.data, out_req.w.strb,
+             expected_data, expected_strb);
+    @(negedge clk);
+    req.w_valid = 0;
+  endtask
+
   initial begin
     done=0; rst_n=0; req='0; out_rsp='0; ar_meta='0; aw_meta='0; received=0; sent=0;
     repeat(3) @(negedge clk);
@@ -133,6 +178,10 @@ module align_transition_case #(parameter int C=2, parameter bit STALL=0)(output 
     wait(received==Total);
     repeat(3) @(negedge clk);
     if(sent!=Total || received!=Total) $fatal(1,"response count mismatch");
+    first_strided_word(EW8, 8, 0);
+    first_strided_word(EW8, 8, 1);
+    first_strided_word(EW64, WriteBytes-8, 0);
+    first_strided_word(EW64, WriteBytes-8, 1);
     out_rsp.aw_ready = 1;
     store_address(VSE, EW16, 3, 64'h80002000);
     store_address(VSXE, EW32, 1, 64'h80002004);
