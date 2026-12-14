@@ -8,17 +8,6 @@
 // This is Ara's slide unit. It is responsible for running the vector slide (up/down)
 // instructions, which need access to the whole Vector Register File.
 
-`ifdef SLDU_DEBUG_ENABLE
-`ifndef VERILATOR
-`ifndef TARGET_SYNTHESIS
-`define SLDU_DEBUG(statement) statement
-`endif
-`endif
-`endif
-`ifndef SLDU_DEBUG
-`define SLDU_DEBUG(statement)
-`endif
-
 module sldu import ara_pkg::*; import rvv_pkg::*; #(
     parameter  int  unsigned NrLanes      = 0,
     parameter  type          vaddr_t = logic, // Type used to address vector register file elements
@@ -299,7 +288,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
   // Counts how many sldu operands were received
   vlen_t [NrLanes-1:0] sldu_operand_cnt_d, sldu_operand_cnt_q;
-  vlen_t slidedown_result_count;
   logic sldu_write_enabled;
 
   // Retain the leading slideup word and the trailing slidedown words.
@@ -646,7 +634,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
   // Remaining bytes of the current instruction in the commit phase
   vlen_t commit_cnt_d, commit_cnt_q;
-  assign slidedown_result_count = (commit_cnt_q / (NrLanes * ELENB)) + 1;
 
   vlen_t ring_cnt_d, ring_cnt_q;
 
@@ -1026,13 +1013,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
                 n_ring_out_d = vslidedown_ring_packets_out(vinsn_issue_q, cluster_id_i, last_cluster_id);
               end   
 
-              `SLDU_DEBUG($display("SLIDEDOWN INIT c=%0d sew=%0d vl=%0d vl_cluster=%0d last=%0d n_out=%0d",
-                cluster_id_i, vinsn_issue_q.vtype.vsew, vinsn_issue_q.vl, vinsn_issue_q.vl_cluster,
-                last_cluster_id, n_ring_out_d);)
-
-              `SLDU_DEBUG($display("SLIDEDOWN NIN c=%0d vl=%0d vl_cluster=%0d last=%0d n_in=%0d",
-                cluster_id_i, vinsn_issue_q.vl, vinsn_issue_q.vl_cluster, last_cluster_id, n_ring_in_d);)
-
               eff_stride_d = eff_stride;
 
               // Initialize counters
@@ -1180,30 +1160,13 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
               fifo_ring_out = sldu_operand_ref[src_lane];
               fifo_ring_valid_out = 1'b1;
-              if ((vinsn_issue_q.op == VSLIDEDOWN) && (n_ring_out_q == 1) && !fifo_ring_ready_inp) begin
-                `SLDU_DEBUG($display("SLIDEDOWN TX BLOCK c=%0d dst_c=%0d dst_lane=%0d n_in=%0d ring_ready=%0b",
-                  cluster_id_i, dst_cluster, dst_lane, n_ring_in_q, fifo_ring_ready_inp);)
-              end
-
               if (fifo_ring_ready_inp) begin
-                if ((vinsn_issue_q.op == VSLIDEDOWN) && (n_ring_out_q <= 2)) begin
-                  `SLDU_DEBUG($display("SLIDEDOWN TX c=%0d n_out=%0d src_lane=%0d dst_c=%0d dst_lane=%0d data=%h",
-                    cluster_id_i, n_ring_out_q, src_lane, dst_cluster, dst_lane, fifo_ring_out);)
-                  `SLDU_DEBUG($display("SLIDEDOWN TX WORD c=%0d vrf=%0d operands=%0d ref=%h,%h,%h,%h",
-                    cluster_id_i, vrf_pnt_q, sldu_operand_cnt_q[0],
-                    sldu_operand_ref[0], sldu_operand_ref[1],
-                    sldu_operand_ref[2], sldu_operand_ref[3]);)
-                end
                 n_ring_out_d = n_ring_out_q - 1;
                 // If this was the last packet to be send on the ring, update pointer
                 update_inp_op_pnt = (n_ring_out_q >= 1) ? 1'b1 : 1'b0;
                 src_lane_d = src_lane_q + 1;
               end
             end else if (n_ring_out_d) begin
-              `SLDU_DEBUG($display("SLIDEDOWN SKIP FIRST c=%0d sew=%0d vrf=%0d in=%0d out=%0d issue=%0d n_out=%0d",
-                cluster_id_i, vinsn_issue_q.vtype.vsew,
-                vrf_pnt_q, in_pnt_q, out_pnt_q,
-                issue_cnt_q, n_ring_out_q);)
               update_inp_op_pnt = 1'b1;
             end
 
@@ -1560,22 +1523,11 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       // Received a grant from the VRF (slide) or from the FUs (reduction).
       // Deactivate the request, but do not bump the pointers for now.
       if (((vinsn_commit.vfu inside {VFU_Alu, VFU_MFpu} && sldu_red_valid_o[lane]) || sldu_result_req_o[lane]) && sldu_result_gnt_i[lane]) begin
-        if ((vinsn_commit.op == VSLIDEDOWN) && (cluster_id_i == 1) &&
-          (lane == NrLanes-1) && (slidedown_result_count <= 4)) begin
-          `SLDU_DEBUG($display("SLIDEDOWN WRITE c=%0d lane=%0d cnt=%0d addr=%0d data=%h be=%b",
-            cluster_id_i, lane, slidedown_result_count,
-            sldu_result_addr_o[lane], sldu_result_wdata_o[lane], sldu_result_be_o[lane]);)
-        end
         result_queue_valid_d[result_queue_read_pnt_q][lane] = 1'b0;
         result_queue_d[result_queue_read_pnt_q][lane]       = '0;
         // Reset the final gnt vector since we are now waiting for another final gnt
         result_final_gnt_d[lane] = 1'b0;
         slide_data_accepted_d[lane] = 1'b1;
-      end else if ((vinsn_commit.op == VSLIDEDOWN) && (cluster_id_i == 1) && (lane == NrLanes-1) &&
-          ((vinsn_commit.vfu inside {VFU_Alu, VFU_MFpu} && sldu_red_valid_o[lane]) || sldu_result_req_o[lane])) begin
-        `SLDU_DEBUG($display("SLIDEDOWN NOGNT c=%0d lane=%0d commit=%0d res_q=%0d res_valid=%0b addr=%0d",
-          cluster_id_i, lane, commit_cnt_q, result_queue_cnt_q,
-          result_queue_valid_q[result_queue_read_pnt_q][lane], sldu_result_addr_o[lane]);)
       end
     end: result_write
 
@@ -1664,11 +1616,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
           `endif
           `endif
         end
-        if ((vinsn_commit.op == VSLIDEDOWN) && (commit_cnt_q <= NrLanes * 8)) begin
-          `SLDU_DEBUG($display("SLIDEDOWN COMMIT c=%0d commit=%0d->%0d ring=%0d issue=%0d result_q=%0d",
-            cluster_id_i, commit_cnt_q, commit_cnt_d, ring_cnt_q,
-            issue_cnt_q, result_queue_cnt_q);)
-        end
       end
     end
 
@@ -1751,13 +1698,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       //                   ((vinsn_ring.op == VSLIDEDOWN) && (n_ring_in_q == 0)) ||
       //                   ((issue_cnt_d < ( is_ring_reduction ? inter_cluser_issue_limit_d : ring_cnt_d)) && (vinsn_queue_d.issue_pnt == vinsn_queue_d.ring_pnt) && (state_d != SLIDE_IDLE));
 
-      if ((vinsn_ring.op == VSLIDEDOWN) && fifo_ring_valid_inp &&
-          (n_ring_in_q > 0) && !ring_ready_to_receive) begin
-        `SLDU_DEBUG($display("SLIDEDOWN RX BLOCK c=%0d ring=%0d issue=%0d n_in=%0d result_q=%0d",
-          cluster_id_i, ring_cnt_q, issue_cnt_q, n_ring_in_q,
-          result_queue_cnt_q);)
-      end
-
       // if ((result_queue_cnt_d || (issue_cnt_d==0) || (issue_cnt_d > 0 && vinsn_ring.broadcast)) && ring_ready_to_receive) begin
       if (receive_slide_packet || receive_reduction_packet) begin
         // We have result after local slide waiting in the result queue for ring
@@ -1765,13 +1705,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         automatic elen_t scalar_op = vinsn_ring.scalar_op;
         automatic ara_op_e op = vinsn_ring.op;
         automatic vew_e sew = vinsn_ring.vtype.vsew;
-
-        if ((vinsn_ring.op == VSLIDEDOWN) && fifo_ring_valid_inp && (n_ring_in_q == 1)) begin
-          `SLDU_DEBUG($display("SLIDEDOWN RX FINAL PRESENT c=%0d src=%0d dst=%0d lane=%0d ready=%0b ring=%0d issue=%0d n_in=%0d",
-            cluster_id_i, sldu_ring_i.src_cluster, sldu_ring_i.dst_cluster,
-            sldu_ring_i.dst_lane, ring_ready_to_receive, ring_cnt_q,
-            issue_cnt_q, n_ring_in_q);)
-        end
 
         if (receive_ring_packet) begin
           ///// HANDLE RING PACKET /////
@@ -1803,16 +1736,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
           
           // By default, acknowledge fifo that data has been accepted.
           fifo_ring_ready_out = 1'b1;
-          if ((vinsn_ring.op == VSLIDEUP) || (vinsn_ring.op == VSLIDEDOWN)) begin
-            if ((vinsn_ring.op == VSLIDEDOWN) && (n_ring_in_q <= 2)) begin
-              `SLDU_DEBUG($display("SLIDEDOWN RX c=%0d vl=%0d ring_cnt=%0d n_in=%0d lane=%0d data=%h prev_valid=%b prev=%h edge=%0b",
-                cluster_id_i, vinsn_ring.vl, ring_cnt_q, n_ring_in_q,
-                sldu_ring_i.dst_lane, fifo_ring_inp,
-                ring_data_prev_valid_q[sldu_ring_i.dst_lane],
-                ring_data_prev_q[sldu_ring_i.dst_lane], is_edge_cluster);)
-            end
-          end
-
           // For the edge cluster, We need to have the current ring packet and the previous ring packet
           if (is_edge_cluster) begin
             
@@ -1934,8 +1857,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               end
             endcase
             if (finish_last_result) begin
-              `SLDU_DEBUG($display("SLIDEDOWN FINISH c=%0d op=%0d ring=%0d n_in=%0d prev_valid=%0b",
-                cluster_id_i, op, ring_cnt_q, n_ring_in_q, |ring_data_prev_valid_q);)
               ring_data_prev_d = '0;
               ring_data_prev_valid_d = '0;
               slide_result_valid = 1'b1;
@@ -1960,11 +1881,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         ring_cnt_d = ring_cnt_q - 8*NrLanes;
       end else begin
         ring_cnt_d = '0;
-      end
-      if ((vinsn_ring.op == VSLIDEDOWN) && (n_ring_in_q <= 2)) begin
-        `SLDU_DEBUG($display("SLIDEDOWN RESULT c=%0d ring=%0d->%0d issue=%0d commit=%0d n_in=%0d->%0d result_q=%0d",
-          cluster_id_i, ring_cnt_q, ring_cnt_d, issue_cnt_q, commit_cnt_q,
-          n_ring_in_q, n_ring_in_d, result_queue_cnt_q);)
       end
 
       // Update counters and pointers
@@ -2411,5 +2327,3 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   end
 
 endmodule: sldu
-
-`undef SLDU_DEBUG
