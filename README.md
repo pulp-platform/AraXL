@@ -180,9 +180,7 @@ It is also possible to simulate the unit tests compiled in the `apps` folder. Gi
 ```bash
 # Go to the hardware folder
 cd hardware
-# Apply the patches (only need to run this once)
-make apply-patches
-# Verilate the design
+# Verilate the design (Ensure patches are applied)
 make verilate
 # Run the tests
 make riscv_tests_simv

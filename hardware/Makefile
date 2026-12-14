@@ -179,6 +179,7 @@ checkout: $(BENDER)
 	echo "Applying patches..."
 	git -C "$(ROOT_DIR)/deps/axi" apply "$(ARA_DIR)/patches/AraXL-64L.patch"
 	git -C "$(ROOT_DIR)/deps/tech_cells_generic" apply "$(ARA_DIR)/hardware/patches/0001-tech-cells-generic-sram.patch"
+	git -C "$(ROOT_DIR)/deps/ariane" apply "$(ARA_DIR)/hardware/patches/0002-cva6-accelerator-dispatch-handshake.patch"
 
 # Library
 .PHONY: lib
