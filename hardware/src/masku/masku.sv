@@ -298,7 +298,9 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
 
   // iteration count for masked instrctions
   always_comb begin
-    if (vinsn_issue_valid && &masku_operand_a_valid_i) begin
+    // Advance the count only after both the source and mask have arrived.
+    if (vinsn_issue_valid && &masku_operand_a_valid_i &&
+        (!(vinsn_issue.op inside {[VCPOP:VFIRST]}) || vinsn_issue.vm || &masku_operand_m_valid_i)) begin
       iteration_count_d = iteration_count_q + 1'b1;
     end else begin
       iteration_count_d = iteration_count_q;
@@ -340,7 +342,7 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
   logic  [$clog2(VcpopParallelism):0]    popcount;
   logic  [$clog2(VLEN):0]                popcount_d, popcount_q;
   logic  [$clog2(VfirstParallelism)-1:0] vfirst_count;
-  logic  [$clog2(VLEN)-1:0]              vfirst_count_d, vfirst_count_q;
+  vlen_cluster_t                       vfirst_count_d, vfirst_count_q;
   logic                                  vfirst_empty;
 
   // Pointers
@@ -367,7 +369,7 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
 
   // assign operand slices to be processed by popcount and lzc
   assign vcpop_slice  = vcpop_operand[(iteration_count_q[idx_width(N_SLICES_CPOP)-1:0] * VcpopParallelism) +: VcpopParallelism];
-  assign vfirst_slice = vcpop_operand[(in_ready_cnt_q[idx_width(N_SLICES_VFIRST)-1:0] * VfirstParallelism) +: VfirstParallelism];
+  assign vfirst_slice = vcpop_operand[(iteration_count_q[idx_width(N_SLICES_VFIRST)-1:0] * VfirstParallelism) +: VfirstParallelism];
 
   assign in_ready_cnt_delta_q = 1;
 
@@ -498,11 +500,11 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
       // Only ready when all slices are computed
       if (|masku_operand_a_valid_i) begin
         in_ready_cnt_en = 1'b1;
-        if (pe_req_i.op inside{[VCPOP:VFIRST]}) begin
-          if (iteration_count_q == (((vinsn_commit.vl_org) + VcpopParallelism - 1) / VcpopParallelism) - 1 || iteration_count_q == ((NrLanes*DataWidth-1) / VcpopParallelism)) begin
-            masku_operand_ready = 1'b1;
-          end
-        end 
+        // Scalar mask operations hold each word until its final slice or tail.
+        if (vinsn_issue.op inside {[VCPOP:VFIRST]}) begin
+          masku_operand_ready = iteration_count_q % N_SLICES_CPOP == N_SLICES_CPOP - 1 ||
+              issue_cnt_q <= VcpopParallelism;
+        end
       end else begin
         in_ready_cnt_en = 1'b0;
       end
@@ -791,12 +793,16 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
             endcase
           end
         end
-        [VCPOP:VFIRST] : begin
-          vcpop_operand = (!vinsn_issue.vm) ? alu_operand_b_seq & bit_enable_mask : alu_operand_b_seq;
-
-          for (int i = 0; i < (NrLanes*ELEN); i++) begin
-            vl_mask[i] = (i < (vinsn_issue.vl_org - ((iteration_count_q/VcpopParallelism) * VcpopParallelism)));
+        // Put source and mask bytes in the same order before counting their bits.
+        [VCPOP:VFIRST]: begin
+          for (int b = 0; b < NrLanes*StrbWidth; b++) begin
+            automatic int mask_byte = shuffle_index(b, NrLanes, vinsn_issue.eew_vmask);
+            vcpop_operand[8*b +: 8] = alu_operand_b_seq[8*b +: 8] &
+                (vinsn_issue.vm ? 8'hff : masku_operand_m_i[mask_byte / StrbWidth][8*(mask_byte % StrbWidth) +: 8]);
           end
+          // Exclude bits beyond VL in every word, including the final partial word.
+          for (int i = 0; i < NrLanes*ELEN; i++)
+            vl_mask[i] = (iteration_count_q / N_SLICES_CPOP) * NrLanes * ELEN + i < vinsn_issue.vl_org;
           vcpop_operand &= vl_mask;
         end
         default: begin
@@ -810,7 +816,8 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
     end
 
     // Only needed for vcpop and vfirst to ensure that all slices are calculated
-    if (!(pe_req_i.op inside{[VCPOP:VFIRST]})) begin
+    // Buffered operands belong to the issued instruction, even if the next request changes.
+    if (!(vinsn_issue.op inside{[VCPOP:VFIRST]})) begin
       masku_operand_ready = 1'b1;
     end
 
@@ -1006,7 +1013,9 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
 
     // Is there an instruction ready to be issued?
     if (vinsn_issue_valid && vd_scalar(vinsn_issue.op)) begin
-      if (&(masku_operand_a_valid_i | fake_a_valid) && (&masku_operand_m_valid_i || vinsn_issue.vm)) begin
+      // Scalar mask operations must receive every requested lane before consuming its word.
+      if (&masku_operand_a_valid_i &&
+          (&masku_operand_m_valid_i || vinsn_issue.vm)) begin
 
         masku_operand_a_ready_o = masku_operand_a_valid_i;
 
@@ -1027,24 +1036,17 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
 
         popcount_d     = popcount_q + popcount;
 
-        if (masku_operand_a_valid_i && (popcount_q == 0)) begin
-          if (vfirst_empty) begin
-            if (cluster_id_i == 0 && vinsn_issue.vl_cluster < NrLanes) begin
-              vfirst_count_d = 0;
-            end else begin
-              vfirst_count_d = vfirst_count_q + (VfirstParallelism << num_clusters_i);
-            end
-          end else begin
-            vfirst_count_d = vfirst_count_q + ((vfirst_count >> 2) << ($clog2(NrLanes) + num_clusters_i)) + (vfirst_count & 2'b11);
-          end
-          if (iteration_count_q == 0) begin
-            vfirst_count_d += cluster_id_i * NrLanes;
-          end
+        // Translate the first participating local bit into its architectural index.
+        // Drain later words after a hit so the next instruction sees no leftovers.
+        if (vinsn_issue.op == VFIRST && popcount_q == 0 && !vfirst_empty) begin
+          automatic int local_bit = iteration_count_q * VfirstParallelism + vfirst_count;
+          vfirst_count_d = vlen_cluster_t'(((local_bit / NrLanes) << num_clusters_i) * NrLanes +
+              cluster_id_i * NrLanes + local_bit % NrLanes);
         end
 
         // if this is the last beat, commit the result to the scalar_result queue
         if (iteration_count_d >= ((vinsn_issue.vl_org) / VcpopParallelism) + |vinsn_issue.vl_org[idx_width(VcpopParallelism)-1:0]) begin
-          result_scalar_d = (vinsn_issue.op == VCPOP) ? popcount_d : (popcount_d || (vinsn_issue.vl_org < NrLanes &&  cluster_id_i == 0)) ? vfirst_count_d : {1'b0, {($bits(elen_t)-1){1'b1}}};
+          result_scalar_d = (vinsn_issue.op == VCPOP) ? popcount_d : popcount_d ? vfirst_count_d : {1'b0, {($bits(elen_t)-1){1'b1}}};
           result_scalar_valid_d = '1;
           
           // Decrement the commit counter by the entire number of elements,
@@ -1383,17 +1385,6 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
       vinsn_queue_d.commit_cnt += 1;
     end
   end: p_masku
-
-  `ifndef SYNTHESIS
-  always @(posedge clk_i) begin : p_trace_mask_layout
-    if (rst_ni && !vinsn_queue_full && pe_req_valid_i && !vinsn_running_q[pe_req_i.id] &&
-        (!pe_req_i.vm || pe_req_i.vfu == VFU_MaskUnit)) begin
-      $display("MASK_TRACE time=%0t path=%m event=ISSUE id=%0d op=%s vm=%0b vd=%0d use_vd=%0b eew_vmask=%0d eew_vd_op=%0d vsew=%0d vl=%0d",
-        $time, pe_req_i.id, pe_req_i.op.name(), pe_req_i.vm, pe_req_i.vd,
-        pe_req_i.use_vd, pe_req_i.eew_vmask, pe_req_i.eew_vd_op, pe_req_i.vtype.vsew, pe_req_i.vl);
-    end
-  end
-  `endif
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin

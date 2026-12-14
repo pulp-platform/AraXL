@@ -641,6 +641,9 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
             if ((operand_request_i[AluB].vl << (int'(EW64) - int'(pe_req.eew_vs2))) * NrLanes !=
                 pe_req.vl) operand_request_i[AluB].vl += 1;
           end
+          // Fetch every source byte needed by either scalar mask operation.
+          if (pe_req.op inside {[VCPOP:VFIRST]})
+            operand_request_i[AluB].vl = (pe_req.vl + NrLanes - 1) / NrLanes;
           operand_request_push[AluB] = pe_req.use_vs2 && !(pe_req.op inside {[VMFEQ:VMFGE]});
 
           operand_request_i[MulFPUA] = '{

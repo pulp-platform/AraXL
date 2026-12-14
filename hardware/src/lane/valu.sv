@@ -316,6 +316,7 @@ module valu import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::idx_width;
   // When the workload is unbalanced, some lanes can start the operation with a zeroed commit counter
   // In this case, the ALU should NOT commit until the inter-lanes phase is over
   logic prevent_commit;
+  logic retire_scalar_result;
 
   logic sldu_red_completed_d, sldu_red_completed_q;
 
@@ -727,8 +728,16 @@ module valu import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::idx_width;
     //////////////////////////////////
 
     alu_result_wdata_o = result_queue_q[result_queue_read_pnt_q].wdata;
+    retire_scalar_result = 1'b0;
     if (alu_state_q == NO_REDUCTION || (alu_state_q == SIMD_REDUCTION && simd_red_cnt_q == simd_red_cnt_max_q)) begin
       alu_result_req_o = result_queue_valid_q[result_queue_read_pnt_q] & ((alu_state_q == SIMD_REDUCTION) || !result_queue_q[result_queue_read_pnt_q].mask);
+      // Internal scalar-mask reductions have no vector destination. Retire
+      // their buffered result without a VRF request, even under VRF backpressure.
+      // The commit entry owns this result; the live request may already differ.
+      if (is_reduction(vinsn_commit.op) && !vinsn_commit.use_vd) begin
+        retire_scalar_result = result_queue_valid_q[result_queue_read_pnt_q];
+        alu_result_req_o = 1'b0;
+      end
     end else begin
       alu_result_req_o = 1'b0;
     end
@@ -742,7 +751,7 @@ module valu import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::idx_width;
 
     // Received a grant from the VRF.
     // Deactivate the request.
-    if (alu_result_gnt_i || mask_operand_gnt) begin
+    if (alu_result_gnt_i || mask_operand_gnt || retire_scalar_result) begin
       result_queue_valid_d[result_queue_read_pnt_q] = 1'b0;
       result_queue_d[result_queue_read_pnt_q]       = '0;
 

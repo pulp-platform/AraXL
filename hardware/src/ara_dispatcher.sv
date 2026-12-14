@@ -1422,13 +1422,11 @@ endfunction
                         ara_req_d.op      = ara_pkg::VMVXS;
                         ara_req_d.vl      = 1;
                       end
-                      5'b10000: begin
-                        // VCPOP calculates the population locally in each cluster
-                        // and must be followed by a redsum instruction to accumulate results from all clusters
-                        if (mask_instr_cnt_q == 2)
-                          mask_instr_cnt_d         = 0;
+                      5'b10000, 5'b10001: begin
+                        // Both scalar mask operations first compute a local result, then
+                        // hold the reduction request until the backend returns its result.
                         if (!mask_instr_cnt_q) begin
-                          ara_req_d.op             = ara_pkg::VCPOP;
+                          ara_req_d.op             = insn.varith_type.rs1 == 5'b10001 ? VFIRST : VCPOP;
                           ara_req_d.use_vs1        = 1'b0;
                           mask_instr_cnt_d         = 1;
                           ara_req_d.vtype.vsew     = EW8;
@@ -1445,47 +1443,7 @@ endfunction
                           ara_req_d.vl_cluster_org = vl_cluster_q;
 
                         end else begin
-                          ara_req_d.op             = ara_pkg::VREDSUM;
-                          ara_req_d.use_vs1        = 1'b0;
-                          // When executing masked instructions, vredmin operates on 64 bit elements
-                          ara_req_d.vtype.vsew     = EW64;
-                          ara_req_d.conversion_vs1 = OpQueueReductionZExt;
-                          ara_req_d.cvt_resize     = resize_e'(2'b00);
-                          ara_req_d.vl             = (vl_q != 0) ? NrLanes : 0;
-                          if (vl_cluster_q >= cluster_round_elements) begin
-                            ara_req_d.vl_cluster   = cluster_round_elements;
-                          end else begin
-                            ara_req_d.vl_cluster   = ((vl_cluster_q + (NrLanes-1)) / NrLanes) * NrLanes;
-                          end
-                          ara_req_d.token          = ~ara_req_o.token;
-                          ara_req_d.is_mask_instr  = 1'b1;
-                          ara_req_d.vm             = 1;
-                          mask_instr_cnt_d         = 2;
-                        end
-                      end
-                      5'b10001: begin
-                        // VFIRST finds the idx of the first bit which is set
-                        if (mask_instr_cnt_q == 2)
-                          mask_instr_cnt_d         = 0;
-                        if (!mask_instr_cnt_q) begin
-                          ara_req_d.op             = ara_pkg::VFIRST;
-                          ara_req_d.use_vs1        = 1'b0;
-                          mask_instr_cnt_d         = 1;
-                          ara_req_d.vtype.vsew     = EW8;
-                          ara_req_d.eew_vd_op      = EW64;
-                          // We operate on ceil(vl/8) bytes
-                          ara_req_d.vl             = (vl_q >> 3) + |vl_q[2:0];
-                          if (vl_q == 0) begin
-                            mask_instr_cnt_d       = 0;           // If vl_q = 0, it will not participate during reduction
-                            ara_req_d.vl_cluster   = 0;
-                          end else begin
-                            ara_req_d.vl_cluster   = (vl_cluster_q >> 3) + |vl_cluster_q[2:0];  
-                          end
-                          ara_req_d.vl_org         = vl_q;
-                          ara_req_d.vl_cluster_org = vl_cluster_q;
-
-                        end else if (mask_instr_cnt_q == 1) begin
-                          ara_req_d.op             = ara_pkg::VREDMIN;
+                          ara_req_d.op             = insn.varith_type.rs1 == 5'b10001 ? VREDMIN : VREDSUM;
                           ara_req_d.use_vs1        = 1'b0;
                           // When executing masked instructions, vredmin operates on 64 bit elements
                           ara_req_d.vtype.vsew     = EW64;
@@ -1531,7 +1489,9 @@ endfunction
                         acc_resp_o.req_ready   = 1'b1;
                         acc_resp_o.resp_valid  = 1'b1;
                         ara_req_valid_d        = 1'b0;
-                        acc_resp_o.result      = ara_resp_i.resp;
+                        // The signed minimum uses INT64_MAX as its no-hit identity.
+                        acc_resp_o.result      = (insn.varith_type.rs1 == 5'b10001 &&
+                            ara_resp_i.resp == {1'b0, {63{1'b1}}}) ? '1 : ara_resp_i.resp;
                         acc_resp_o.error       = ara_resp_i.error;
                         mask_instr_cnt_d       = 0;
                       end
@@ -3757,7 +3717,7 @@ endfunction
         automatic logic need_layout = 1'b0;
         automatic logic [4:0] layout_reg = '0;
         automatic vew_e layout_eew = EW8;
-        if (ara_req_d.op == VCPOP) begin
+        if (ara_req_d.op inside {[VCPOP:VFIRST]}) begin
           layout_eew = EW8_MASK;
           if (!ara_req_d.vm && eew_q[VMASK] != EW8_MASK && eew_valid_q[VMASK]) begin
             need_layout = 1'b1;
@@ -3867,6 +3827,7 @@ endfunction
       acc_resp_o.req_ready  = ~((is_vload & load_complete_q) | (is_vstore & store_complete_q));
       acc_resp_o.resp_valid = ~((is_vload & load_complete_q) | (is_vstore & store_complete_q));
       ara_req_valid_d  = 1'b0;
+      if (ara_req_d.op == VFIRST && vl_cluster_q == 0) acc_resp_o.result = '1;
       load_zero_vl     = is_vload;
       store_zero_vl    = is_vstore;
     end
