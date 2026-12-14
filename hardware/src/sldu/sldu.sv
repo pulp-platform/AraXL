@@ -21,7 +21,6 @@
 
 module sldu import ara_pkg::*; import rvv_pkg::*; #(
     parameter  int  unsigned NrLanes      = 0,
-    parameter  int  unsigned NrClusters   = 0,   // Number of Ara instances
     parameter  type          vaddr_t = logic, // Type used to address vector register file elements
     // Dependant parameters. DO NOT CHANGE!
     localparam int  unsigned DataWidth = $bits(elen_t), // Width of the lane datapath
@@ -335,12 +334,12 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
                                (vinsn_commit.op inside {VSLIDEUP, VSLIDEDOWN});
   assign slide_commit_base = vaddr_t'(vaddr(vinsn_commit.vd, NrLanes));
   assign slideup_issue_prefix = vlen_t'(vinsn_issue_q.tot_slide >>
-    slide_word_shift(vinsn_issue_q.vtype.vsew, NrLanes, NrClusters));
+    slide_word_shift(vinsn_issue_q.vtype.vsew, NrLanes, num_clusters_i));
   assign slideup_commit_prefix = vlen_t'(vinsn_commit.tot_slide >>
-    slide_word_shift(vinsn_commit.vtype.vsew, NrLanes, NrClusters));
+    slide_word_shift(vinsn_commit.vtype.vsew, NrLanes, num_clusters_i));
   assign slide_accept_vl = pe_req_i.op == VSLIDEDOWN && !pe_req_i.use_scalar_op ?
-    slidedown_padded_vl(pe_req_i, NrLanes, NrClusters) : pe_req_i.vl;
-  assign slidedown_lane_elements = slidedown_lane_vl(pe_req_i, NrLanes, NrClusters);
+    slidedown_padded_vl(pe_req_i, NrLanes, num_clusters_i) : pe_req_i.vl;
+  assign slidedown_lane_elements = slidedown_lane_vl(pe_req_i, NrLanes, num_clusters_i);
   assign slidedown_source_words = vlen_t'(
     ((int'(slidedown_lane_elements) << pe_req_i.eew_vs2) + ELENB - 1) / ELENB);
   assign slidedown_replay_ready = vinsn_issue_q.start_generic_slide ||
@@ -659,8 +658,9 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   logic fifo_ring_ready_inp, fifo_ring_ready_out;
   logic fifo_ring_valid_out, fifo_ring_valid_inp;
   logic broadcast_valid_d, broadcast_valid_q;                             // Indicates 
-  logic [$clog2(NrClusters)-1:0] broadcast_cnt_d, broadcast_cnt_q;        // Indicates how many values a cluster needs to broadcast
-  logic [$clog2(NrClusters)-1:0] send_broadcast_d, send_broadcast_q;      // Indicates the maximum amount to broadcast
+  // Fixed widths cover the broadcast tree for every supported cluster count.
+  num_cluster_t broadcast_cnt_d, broadcast_cnt_q;
+  num_cluster_t send_broadcast_d, send_broadcast_q;
   logic broadcasting_d, broadcasting_q;                                   // Indicates that reduction is finished and broadcasting can run
   assign sldu_write_enabled = !broadcasting_q && !broadcast_valid_q;
   elen_t final_result_red_d, final_result_red_q;                          // Final result of the reduction needed for broadcasting     
@@ -1066,9 +1066,9 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               if(vinsn_issue_q.broadcast) begin
                 // Cluster 0
                 if (cluster_id_i == 0) begin                            
-                  if (vinsn_commit.vl_cluster >= NrClusters * NrLanes) begin   // All clusters participate in broadcasting
-                    issue_cnt_d += NrLanes * ($clog2(NrClusters) << EW64);
-                    inter_cluser_issue_limit_d += NrLanes * ($clog2(NrClusters) << EW64);
+                  if (vinsn_commit.vl_cluster >= total_lanes) begin   // All clusters participate in broadcasting
+                    issue_cnt_d += NrLanes * (int'(num_clusters_i) << EW64);
+                    inter_cluser_issue_limit_d += NrLanes * (int'(num_clusters_i) << EW64);
                   end else begin
                     issue_cnt_d += NrLanes * ((cluster_id_bits(last_cluster_id) + 1) << EW64);
                     inter_cluser_issue_limit_d += NrLanes * ((cluster_id_bits(last_cluster_id) + 1) << EW64);
@@ -1626,8 +1626,8 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               broadcast_cnt_d = 1;                                                    // Every cluster receives at least 1 packet
 
               if (cluster_id_i == 0 && last_cluster_id > 1) begin                     // If 2 cluster configuration, cluster 0 only needs to broadcast 1 packet
-                if (vinsn_commit.vl_cluster >= NrClusters * NrLanes) begin            // All clusters participate in broadcasting
-                  broadcast_cnt_d = $clog2(NrClusters);
+                if (vinsn_commit.vl_cluster >= total_lanes) begin            // All clusters participate in broadcasting
+                  broadcast_cnt_d = num_clusters_i;
                 end else begin
                   broadcast_cnt_d += cluster_id_bits(last_cluster_id);  
                 end
@@ -1718,7 +1718,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
     // Check if we have a valid data from the input fifo from the ring
     // and set the ring data to the desired lane
-    // For the clusters at the edge (Cluster-0 or NrClusters-1), use the current ring data and previous ring data.
+    // For the edge clusters (zero or max_cluster_id), use current and previous ring data.
     // For the other clusters, set the input ring data to the edge lane of the current cluster.
     // If this is inter lane reduction, where ring is not needed, we just set data to valid.
     
@@ -2119,7 +2119,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       logical_byte = word * ELENB * NrLanes +
         deshuffle_index(vlen_t'(lane * ELENB + b), NrLanes, insn.vtype.vsew);
       local_element = logical_byte >> insn.vtype.vsew;
-      global_element = ((local_element / NrLanes) * NrClusters + int'(cluster_id)) * NrLanes +
+      global_element = (((local_element / NrLanes) << num_clusters_i) + int'(cluster_id)) * NrLanes +
         (local_element % NrLanes);
       slide_destination_bytes[b] = local_element < local_vl &&
         (insn.op != VSLIDEUP || global_element >= insn.tot_slide);
@@ -2151,7 +2151,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     automatic vlen_t elements_per_word = NrLanes << (3-int'(insn.vtype.vsew));
     vslidedown_ring_packets_out = (insn.vl + elements_per_word - 1) / elements_per_word;
     if (cluster_id == 0) begin
-      if ((insn.vtype.vsew == EW64) || (insn.vl_cluster <= NrLanes * NrClusters)) begin
+      if ((insn.vtype.vsew == EW64) || (insn.vl_cluster <= total_lanes)) begin
         vslidedown_ring_packets_out = (vslidedown_ring_packets_out > 0) ? vslidedown_ring_packets_out-1 : 0;
       end
     end
@@ -2178,9 +2178,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     input vlen_t vl_total,
     input int cluster
   );
-    automatic vlen_t full_rows = vl_total / (NrLanes * NrClusters);
-    automatic int rem_in_row = int'(vl_total % (NrLanes * NrClusters)) - cluster * NrLanes;
-    cluster_elements = full_rows * NrLanes + vlen_t'((rem_in_row <= 0) ? 0 : ((rem_in_row >= NrLanes) ? NrLanes : rem_in_row));
+    return cluster_local_vl(vlen_cluster_t'(vl_total), NrLanes, num_clusters_i, id_cluster_t'(cluster));
   endfunction
 
   function automatic vlen_t vslidedown_ring_packets_in(
@@ -2224,7 +2222,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     input pe_req_t insn,
     input id_cluster_t cluster_id
   );
-    automatic vlen_cluster_t rem = insn.vl_cluster % (NrLanes * NrClusters);
+    automatic vlen_cluster_t rem = insn.vl_cluster & (vlen_cluster_t'(total_lanes) - 1);
     automatic id_cluster_t last_cluster = (rem == 0)
                                            ? max_cluster_id
                                            : id_cluster_t'((rem - 1) >> $clog2(NrLanes));
@@ -2238,7 +2236,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       end
       VSLIDEDOWN: begin
         if (insn.vl == 0 || eff_stride == 0 ||
-            ((cluster_id == 0) && (insn.vl_cluster <= NrLanes * NrClusters) && !insn.use_scalar_op)) begin
+            ((cluster_id == 0) && (insn.vl_cluster <= total_lanes) && !insn.use_scalar_op)) begin
           slide_ring_packets_in = '0;
         end else begin
           slide_ring_packets_in = vslidedown_ring_packets_in(insn, cluster_id, last_cluster);

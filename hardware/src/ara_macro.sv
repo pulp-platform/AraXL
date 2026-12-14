@@ -9,7 +9,6 @@
 module ara_macro import ara_pkg::*; import rvv_pkg::*; #(
     // RVV Parameters
     parameter  int           unsigned NrLanes      = 0,   // Number of parallel vector lanes per Ara instance
-    parameter  int           unsigned NrClusters   = 0,   // Number of Ara instances
     // Support for floating-point data types
     parameter  fpu_support_e          FPUSupport   = FPUSupportHalfSingleDouble,
     // External support for vfrec7, vfrsqrt7
@@ -17,7 +16,6 @@ module ara_macro import ara_pkg::*; import rvv_pkg::*; #(
     // Support for fixed-point data types
     parameter  fixpt_support_e        FixPtSupport = FixedPointEnable,
     // AXI Interface
-    parameter  int           unsigned AxiDataWidth        = 0,
     parameter  int           unsigned AxiAddrWidth        = 0,
     parameter  int           unsigned ClusterAxiDataWidth = 0,
 
@@ -47,7 +45,7 @@ module ara_macro import ara_pkg::*; import rvv_pkg::*; #(
 
     // Id
     input  id_cluster_t       cluster_id_i,
-    input  num_cluster_t      num_clusters_i,
+    input  num_cluster_t      num_clusters_i, // log2(cluster count), stable while active
 
     // Interface with Ariane
     input  accelerator_req_t  acc_req_i,
@@ -263,7 +261,6 @@ module ara_macro import ara_pkg::*; import rvv_pkg::*; #(
 
   ara #(
     .NrLanes     (NrLanes             ),
-    .NrClusters  (NrClusters          ),
     .FPUSupport  (FPUSupport          ),
     .FPExtSupport(FPExtSupport        ),
     .FixPtSupport(FixPtSupport        ),

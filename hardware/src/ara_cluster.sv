@@ -176,11 +176,9 @@ module ara_cluster import ara_pkg::*; import rvv_pkg::*;  #(
   for (genvar cluster=0; cluster < NrClusters; cluster++) begin : p_cluster
       ara_macro #(
         .NrLanes           (NrLanes             ),
-        .NrClusters        (NrClusters          ),
         .FPUSupport        (FPUSupport          ),
         .FPExtSupport      (FPExtSupport        ),
         .FixPtSupport      (FixPtSupport        ),
-        .AxiDataWidth      (AxiDataWidth        ),
         .AxiAddrWidth      (AxiAddrWidth        ),
         .ClusterAxiDataWidth (ClusterAxiDataWidth),
         .cluster_axi_ar_t  (cluster_axi_ar_t    ),

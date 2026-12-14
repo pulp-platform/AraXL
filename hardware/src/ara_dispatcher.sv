@@ -10,7 +10,6 @@
 
 module ara_dispatcher import ara_pkg::*; import rvv_pkg::*; #(
     parameter int           unsigned NrLanes      = 0,
-    parameter int           unsigned NrClusters   = 0,   // Number of Ara instances
     // Support for floating-point data types
     parameter fpu_support_e          FPUSupport   = FPUSupportHalfSingleDouble,
     // External support for vfrec7, vfrsqrt7
@@ -268,7 +267,7 @@ endfunction
   logic null_vslideup;
   // In case of a generic slidedown all clusters need to participate
   logic all_participate;
-  // In case vl < NrClusters * NrLanes and only up to the lower 4 bits of a byte are stored 
+  // In case vl is below one configured cluster round and only up to the lower 4 bits of a byte are stored
   // an axi_request from the next cluster is also needed to preserve the upper 4 bits in the destination
   // register since store granularity is 8 bits
 
@@ -306,12 +305,15 @@ endfunction
   rvv_instruction_t slide_insn;
   elen_t slide_offset, slide_steps;
   int unsigned slide_vlmax_m1, slide_vlmax;
+  vlen_cluster_t cluster_round_elements;
+
+  assign cluster_round_elements = vlen_cluster_t'(NrLanes) << num_clusters_i;
 
   assign slide_insn = rvv_instruction_t'(acc_req_i.insn.instr);
   assign slide_offset = slide_insn.varith_type.func3 == OPIVI ?
     elen_t'(slide_insn.varith_type.rs1) : acc_req_i.rs1;
   assign slide_steps = slide_offset &
-    ((elen_t'(1) << slide_word_shift(vtype_q.vsew, NrLanes, NrClusters)) - 1);
+    ((elen_t'(1) << slide_word_shift(vtype_q.vsew, NrLanes, num_clusters_i)) - 1);
   assign slide_vlmax_m1 = (VLENB << num_clusters_i) >> vtype_q.vsew;
   assign slide_vlmax = vtype_q.vlmul[2] ?
     slide_vlmax_m1 >> (8 - int'(vtype_q.vlmul)) : slide_vlmax_m1 << int'(vtype_q.vlmul);
@@ -1447,8 +1449,8 @@ endfunction
                           ara_req_d.conversion_vs1 = OpQueueReductionZExt;
                           ara_req_d.cvt_resize     = resize_e'(2'b00);
                           ara_req_d.vl             = (vl_q != 0) ? NrLanes : 0;
-                          if ((vl_cluster_q/(NrLanes * NrClusters)) >= 1) begin
-                            ara_req_d.vl_cluster   = NrLanes * NrClusters;
+                          if (vl_cluster_q >= cluster_round_elements) begin
+                            ara_req_d.vl_cluster   = cluster_round_elements;
                           end else begin
                             ara_req_d.vl_cluster   = ((vl_cluster_q + (NrLanes-1)) / NrLanes) * NrLanes;
                           end
@@ -1487,8 +1489,8 @@ endfunction
                           ara_req_d.conversion_vs1 = OpQueueReductionZExt;
                           ara_req_d.cvt_resize     = resize_e'(2'b00);
                           ara_req_d.vl             = (vl_q != 0) ? NrLanes : 0;
-                          if ((vl_cluster_q/(NrLanes * NrClusters)) >= 1) begin
-                            ara_req_d.vl_cluster   = NrLanes * NrClusters;
+                          if (vl_cluster_q >= cluster_round_elements) begin
+                            ara_req_d.vl_cluster   = cluster_round_elements;
                           end else begin
                             ara_req_d.vl_cluster   = ((vl_cluster_q + (NrLanes-1)) / NrLanes) * NrLanes;
                           end
@@ -1573,8 +1575,8 @@ endfunction
                             ara_req_d.vl              = NrLanes;
                             mask_instr_cnt_d          += 1;
                           end
-                          if ((vl_cluster_q/(NrLanes * NrClusters)) >= 1) begin
-                            ara_req_d.vl_cluster      = NrLanes * NrClusters;
+                          if (vl_cluster_q >= cluster_round_elements) begin
+                            ara_req_d.vl_cluster      = cluster_round_elements;
                           end else begin
                             ara_req_d.vl_cluster      = ((vl_cluster_q + (NrLanes-1)) / NrLanes) * NrLanes;
                           end
@@ -1603,12 +1605,8 @@ endfunction
                             ara_req_d.vl              = '0;
                           end else begin                                // calculate vl according to the vfirst idx
                             ara_req_d.vl_cluster      = ara_resp_i.resp;
-                            ara_req_d.vl              = (ara_resp_i.resp / (NrClusters * NrLanes)) * NrLanes;                             
-                            if (cluster_id_i * NrLanes <= ara_resp_i.resp % (NrClusters * NrLanes) && ara_resp_i.resp % (NrClusters * NrLanes) < (cluster_id_i + 1) * NrLanes) begin
-                              ara_req_d.vl            += ara_resp_i.resp % (NrClusters * NrLanes) - (cluster_id_i * NrLanes); 
-                            end else if (ara_resp_i.resp % (NrClusters * NrLanes) >= (cluster_id_i + 1) * NrLanes) begin
-                              ara_req_d.vl            += NrLanes; 
-                            end
+                            ara_req_d.vl = cluster_local_vl(ara_req_d.vl_cluster, NrLanes,
+                                                            num_clusters_i, cluster_id_i);
                           end
                         end
                       end 
@@ -1646,8 +1644,8 @@ endfunction
                             ara_req_d.vl              = NrLanes;
                             mask_instr_cnt_d          += 1;
                           end
-                          if ((vl_cluster_q/(NrLanes * NrClusters)) >= 1) begin
-                            ara_req_d.vl_cluster      = NrLanes * NrClusters;
+                          if (vl_cluster_q >= cluster_round_elements) begin
+                            ara_req_d.vl_cluster      = cluster_round_elements;
                           end else begin
                             ara_req_d.vl_cluster      = ((vl_cluster_q + (NrLanes-1)) / NrLanes) * NrLanes;
                           end
@@ -1677,12 +1675,8 @@ endfunction
                             ara_req_d.vl              = '0;
                           end else begin                                // calculate vl according to the vfirst idx
                             ara_req_d.vl_cluster      = ara_resp_i.resp + 1;
-                            ara_req_d.vl              = ((ara_resp_i.resp + 1) / (NrClusters * NrLanes)) * NrLanes;                             
-                            if (cluster_id_i * NrLanes <= (ara_resp_i.resp + 1) % (NrClusters * NrLanes) && (ara_resp_i.resp + 1) % (NrClusters * NrLanes) < (cluster_id_i + 1) * NrLanes) begin
-                              ara_req_d.vl            += (ara_resp_i.resp + 1) % (NrClusters * NrLanes) - (cluster_id_i * NrLanes); 
-                            end else if ((ara_resp_i.resp + 1) % (NrClusters * NrLanes) >= (cluster_id_i + 1) * NrLanes) begin
-                              ara_req_d.vl            += NrLanes; 
-                            end
+                            ara_req_d.vl = cluster_local_vl(ara_req_d.vl_cluster, NrLanes,
+                                                            num_clusters_i, cluster_id_i);
                           end 
                         end
                       end 
@@ -1719,8 +1713,8 @@ endfunction
                             ara_req_d.vl              = NrLanes;
                             mask_instr_cnt_d          += 1;
                           end
-                          if ((vl_cluster_q/(NrLanes * NrClusters)) >= 1) begin
-                            ara_req_d.vl_cluster      = NrLanes * NrClusters;
+                          if (vl_cluster_q >= cluster_round_elements) begin
+                            ara_req_d.vl_cluster      = cluster_round_elements;
                           end else begin
                             ara_req_d.vl_cluster      = ((vl_cluster_q + (NrLanes-1)) / NrLanes) * NrLanes;
                           end
@@ -1750,12 +1744,8 @@ endfunction
                             ara_req_d.vl              = '0;
                           end else begin                                // calculate vl according to the vfirst idx
                             ara_req_d.vl_cluster      = ara_resp_i.resp + 1;
-                            ara_req_d.vl              = ((ara_resp_i.resp + 1) / (NrClusters * NrLanes)) * NrLanes;                             
-                            if (cluster_id_i * NrLanes <= (ara_resp_i.resp + 1) % (NrClusters * NrLanes) && (ara_resp_i.resp + 1) % (NrClusters * NrLanes) < (cluster_id_i + 1) * NrLanes) begin
-                              ara_req_d.vl            += (ara_resp_i.resp + 1) % (NrClusters * NrLanes) - (cluster_id_i * NrLanes); 
-                            end else if ((ara_resp_i.resp + 1) % (NrClusters * NrLanes) >= (cluster_id_i + 1) * NrLanes) begin
-                              ara_req_d.vl            += NrLanes; 
-                            end
+                            ara_req_d.vl = cluster_local_vl(ara_req_d.vl_cluster, NrLanes,
+                                                            num_clusters_i, cluster_id_i);
                           end
                         end
                       end 

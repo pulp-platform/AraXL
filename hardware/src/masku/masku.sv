@@ -11,7 +11,6 @@
 
 module masku import ara_pkg::*; import rvv_pkg::*; #(
     parameter  int  unsigned NrLanes = 0,
-    parameter  int           unsigned NrClusters      = 0, // Number of clusters
     parameter  type          vaddr_t = logic, // Type used to address vector register file elements
     // Dependant parameters. DO NOT CHANGE!
     localparam int  unsigned DataWidth = $bits(elen_t), // Width of the lane datapath
@@ -21,6 +20,7 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
     input  logic                                       clk_i,
     input  logic                                       rst_ni,
     input  id_cluster_t                                cluster_id_i,
+    input  num_cluster_t                               num_clusters_i,
     // Interface with the main sequencer
     input  pe_req_t                                    pe_req_i,
     input  logic                                       pe_req_valid_i,
@@ -51,6 +51,9 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
   );
 
   import cf_math_pkg::idx_width;
+
+  vlen_cluster_t cluster_round_mask;
+  assign cluster_round_mask = (vlen_cluster_t'(NrLanes) << num_clusters_i) - 1;
 
   // Local Parameter VcpopParallelism and VfirstParallelism
   //
@@ -540,9 +543,10 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
       // Evaluate the instruction
       unique case (vinsn_issue.op) inside
         [VMANDNOT:VMXNOR]: begin
-          automatic int target_cluster = (vinsn_issue.vl_cluster % (NrClusters * NrLanes)) / 4;                                             // in which cluster the bit needs to be set
+          automatic int target_cluster = (vinsn_issue.vl_cluster & cluster_round_mask) >> $clog2(NrLanes); // in which cluster the bit needs to be set
           automatic int target_lane    = (vinsn_issue.vl/(NrLanes*8))/8;                                                                    // in which lane the bit needs to be set
-          automatic int target_bit     = (NrLanes*(vinsn_issue.vl_cluster/(NrClusters*NrLanes)) + (vinsn_issue.vl_cluster % NrLanes)) - 1;  // the bit position inside the target cluster
+          automatic int target_bit = (NrLanes * (vinsn_issue.vl_cluster >> ($clog2(NrLanes) + num_clusters_i)) +
+                                      (vinsn_issue.vl_cluster % NrLanes)) - 1; // the bit position inside the target cluster
 
           alu_result = (masku_operand_a_i & bit_enable_mask) | (masku_operand_b_i & ~bit_enable_mask);
 
@@ -1028,10 +1032,10 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
             if (cluster_id_i == 0 && vinsn_issue.vl_cluster < NrLanes) begin
               vfirst_count_d = 0;
             end else begin
-              vfirst_count_d = vfirst_count_q + VfirstParallelism * NrClusters;
+              vfirst_count_d = vfirst_count_q + (VfirstParallelism << num_clusters_i);
             end
           end else begin
-            vfirst_count_d = vfirst_count_q + (vfirst_count >> 2) * (NrClusters * NrLanes) + (vfirst_count & 2'b11);
+            vfirst_count_d = vfirst_count_q + ((vfirst_count >> 2) << ($clog2(NrLanes) + num_clusters_i)) + (vfirst_count & 2'b11);
           end
           if (iteration_count_q == 0) begin
             vfirst_count_d += cluster_id_i * NrLanes;

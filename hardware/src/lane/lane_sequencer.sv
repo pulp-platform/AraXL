@@ -9,8 +9,7 @@
 // and with the main sequencer.
 
 module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::idx_width; #(
-    parameter int unsigned NrLanes         = 0,
-    parameter int unsigned NrClusters      = 0  // Number of clusters
+    parameter int unsigned NrLanes         = 0
   ) (
     input  logic                                          clk_i,
     input  logic                                          rst_ni,
@@ -59,7 +58,7 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
 
   pe_req_t pe_req;
   vlen_t slide_prefix_elements;
-  assign slide_prefix_elements = slide_prefix_lane_elements(pe_req, NrLanes, NrClusters);
+  assign slide_prefix_elements = slide_prefix_lane_elements(pe_req, NrLanes, num_clusters_i);
   logic    pe_req_valid;
   logic    pe_req_ready;
 
@@ -565,7 +564,7 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
               operand_request_i[SlideAddrGenA].vstart = pe_req.use_scalar_op ? pe_req.vstart :
                 (pe_req.start_generic_slide ? slide_prefix_elements : '0);
               operand_request_i[SlideAddrGenA].vl =
-                slidedown_lane_vl(pe_req, NrLanes, NrClusters);
+                slidedown_lane_vl(pe_req, NrLanes, num_clusters_i);
               operand_request_push[SlideAddrGenA] = pe_req.use_vs2 &&
                 operand_request_i[SlideAddrGenA].vl != 0;
             end
