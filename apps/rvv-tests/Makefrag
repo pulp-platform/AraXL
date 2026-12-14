@@ -184,6 +184,7 @@ ara_tests_all = vaadd \
             vcompress \
             vreshuffle
 
+# Mask instructions include their extended cases through shared mask_test.h setup.
 ara_tests = vadd \
                vwadd \
                vand \
@@ -220,6 +221,8 @@ ara_tests = vadd \
                vslide1up \
                vslide1down \
                vredsum \
+               vfirst \
+               vcpop \
                vredand \
                vwredsum \
                vfredusum \

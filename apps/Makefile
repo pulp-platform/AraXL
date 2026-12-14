@@ -133,7 +133,7 @@ endef
 define rvtest_compile_template_c
 TESTS_$(1) := $(addprefix bin/, $($(addsuffix _ara_tests, $1)))
 
-bin/$(1)-ara-%: $(TESTS_DIR)/$(1)/%.$(2) $(RUNTIME_LLVM) linker_script
+bin/$(1)-ara-%: $(TESTS_DIR)/$(1)/%.$(2) $(RUNTIME_LLVM) linker_script $(wildcard $(COMMON_DIR)/macros/vector/*.h)
 	mkdir -p bin/
 	$$(RISCV_CC) -Iinclude -I$$(TESTS_DIR)/common/macros/scalar -I$$(TESTS_DIR)/common/macros/vector $$(RISCV_CCFLAGS) $$(RISCV_LDFLAGS) -o $$@ $$< $(RUNTIME_LLVM) -T$$(CURDIR)/common/link.ld
 	$$(RISCV_OBJDUMP) $$(RISCV_OBJDUMP_FLAGS) -D $$@ > $$@.dump
