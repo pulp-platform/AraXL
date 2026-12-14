@@ -390,7 +390,7 @@ endfunction
       eew_vs1      : vtype_q.vsew,
       eew_vs2      : vtype_q.vsew,
       eew_vd_op    : vtype_q.vsew,
-      eew_vmask    : eew_q[VMASK],
+      eew_vmask    : data_eew(eew_q[VMASK]),
       cvt_resize   : CVT_SAME,
       default      : '0
     };
@@ -430,16 +430,17 @@ endfunction
         // These generate a request to Ara's backend
         ara_req_d.vs1          = vs_buffer_q;
         ara_req_d.use_vs1      = 1'b1;
-        ara_req_d.eew_vs1      = eew_old_buffer_q;
+        ara_req_d.eew_vs1      = data_eew(eew_old_buffer_q);
         ara_req_d.is_reshuffle = 1'b1;
         ara_req_d.vm           = 1;
         ara_req_d.scalar_op    = 64'h8FFF_0000;
         ara_req_valid_d        = 1'b1;
-        ara_req_d.vtype.vsew   = eew_old_buffer_q;
+        ara_req_d.vtype.vsew   = data_eew(eew_old_buffer_q);
         ara_req_d.op           = VSE;
         ara_req_d.vl           = VLENB >> ara_req_d.vtype.vsew;
-        ara_req_d.vl_cluster   = ara_req_d.vl << num_clusters_i;
-        ara_req_d.use_eew1     = 1'b0;
+        // Mask transfers retain their global bit count alongside the local byte count.
+        ara_req_d.use_eew1     = eew_old_buffer_q == EW8_MASK;
+        ara_req_d.vl_cluster   = ara_req_d.use_eew1 ? vlen_cluster_t'(VLEN) << num_clusters_i : vlen_cluster_t'(ara_req_d.vl) << num_clusters_i;
         ara_req_d.scale_vl     = 1'b1;
 
         reshuffle_pending_d    = 1;
@@ -471,16 +472,14 @@ endfunction
         ara_req_d.vm           = 1;
         ara_req_d.scalar_op    = 64'h8FFF_0000;
         ara_req_valid_d        = ~reshuffle_ld_issued_q;
-        ara_req_d.vtype.vsew   = eew_new_buffer_q;
+        // The target tag selects mask distribution while the memory datapath still uses bytes.
+        ara_req_d.vtype.vsew   = data_eew(eew_new_buffer_q);
         ara_req_d.op           = VLE;
         ara_req_d.vl           = VLENB >> ara_req_d.vtype.vsew;
-        ara_req_d.vl_cluster   = ara_req_d.vl << num_clusters_i;
-        ara_req_d.use_eew1     = 1'b0;
+        ara_req_d.use_eew1     = eew_new_buffer_q == EW8_MASK;
+        ara_req_d.vl_cluster   = ara_req_d.use_eew1 ? vlen_cluster_t'(VLEN) << num_clusters_i : vlen_cluster_t'(ara_req_d.vl) << num_clusters_i;
 
         reshuffle_pending_d    = 1;
-
-        // Set eew to new eew
-        eew_d[ara_req_d.vd]    = eew_new_buffer_q;
 
         if (ara_resp_valid_i) begin
             state_d               = RESHUFFLE_WAIT;
@@ -543,7 +542,9 @@ endfunction
 
         // If we come from load, finish reshuffle, respond to acc
         // Ack only when all reshuffles are done
-        if (reshuffle_complete_q ) begin
+        if (reshuffle_complete_q) begin
+          // Publish the new width and layout together only after the reload finishes.
+          eew_d[vs_buffer_q] = eew_new_buffer_q;
           unique case (reshuffle_req_d)
             3'b000 : begin
               reshuffle_complete_d  = 1'b0;
@@ -563,17 +564,18 @@ endfunction
                 rs_lmul_cnt_d = '0;
                 unique casez (reshuffle_req_q)
                   3'b??1: begin
-                    eew_old_buffer_d = eew_q[insn.vmem_type.rd];
+                    // Use the completed layout if another operand names the same register.
+                    eew_old_buffer_d = eew_d[insn.vmem_type.rd];
                     eew_new_buffer_d = ara_req_d.vtype.vsew;
                     vs_buffer_d      = insn.varith_type.rd;
                   end
                   3'b?10: begin
-                    eew_old_buffer_d = eew_q[insn.vmem_type.rs2];
+                    eew_old_buffer_d = eew_d[insn.vmem_type.rs2];
                     eew_new_buffer_d = ara_req_d.eew_vs2;
                     vs_buffer_d      = insn.varith_type.rs2;
                   end
                   3'b100: begin
-                    eew_old_buffer_d = eew_q[insn.vmem_type.rs1];
+                    eew_old_buffer_d = eew_d[insn.vmem_type.rs1];
                     eew_new_buffer_d = ara_req_d.eew_vs1;
                     vs_buffer_d      = insn.varith_type.rs1;
                   end
@@ -596,7 +598,8 @@ endfunction
       end
     endcase
 
-    if (state_d == NORMAL_OPERATION && state_q != RESHUFFLE_LD && state_q != RESHUFFLE_ST && state_q != RESHUFFLE_WAIT) begin
+    // Finish a layout conversion before decoding the waiting instruction again.
+    if (state_d == NORMAL_OPERATION && !(state_q inside {RESHUFFLE_LD, RESHUFFLE_ST, RESHUFFLE_WAIT})) begin
 
       ara_req_d.is_reshuffle = 1'b0;
 
@@ -854,8 +857,8 @@ endfunction
                     // With a normal vmv.v.v, copy input eew to output
                     // to avoid unnecessary reshuffles
                     if (insn.varith_type.vm) begin
-                      ara_req_d.eew_vs1    = eew_q[ara_req_d.vs1];
-                      ara_req_d.vtype.vsew = eew_q[ara_req_d.vs1];
+                      ara_req_d.eew_vs1    = data_eew(eew_q[ara_req_d.vs1]);
+                      ara_req_d.vtype.vsew = data_eew(eew_q[ara_req_d.vs1]);
                       ara_req_d.vl         = (vl_q << vtype_q.vsew[1:0]) >> ara_req_d.eew_vs1[1:0];
                     end
                   end
@@ -1245,7 +1248,7 @@ endfunction
                     // Execute also if vl == 0
                     ignore_zero_vl_check = 1'b1;
                     // The number of elements depends on the EEW we will consider
-                    vlmax = VLENB >> eew_q[insn.varith_type.rs2];
+                    vlmax = VLENB >> data_eew(eew_q[insn.varith_type.rs2]);
                     // Rescale the maximum vector length depending on how many
                     // registers we should copy (VLMAX = simm[2:0] * VLEN / SEW).
                     unique case (insn.varith_type.rs1[17:15])
@@ -1277,9 +1280,9 @@ endfunction
                     ara_req_d.use_vs1       = 1'b1;
                     ara_req_d.use_vs2       = 1'b0;
                     ara_req_d.vs1           = insn.varith_type.rs2;
-                    ara_req_d.eew_vs1       = eew_q[insn.varith_type.rs2];
+                    ara_req_d.eew_vs1       = data_eew(eew_q[insn.varith_type.rs2]);
                     // Copy the encoding information to the new register
-                    ara_req_d.vtype.vsew    = eew_q[insn.varith_type.rs2];
+                    ara_req_d.vtype.vsew    = data_eew(eew_q[insn.varith_type.rs2]);
                     ara_req_d.vl            = vlmax; // whole register move
                     ara_req_d.vl_cluster    = vlmax << num_clusters_i;
                   end
@@ -1868,7 +1871,7 @@ endfunction
                     case (insn.varith_type.rs1)
                       5'b00010: begin // VZEXT.VF8
                         ara_req_d.conversion_vs2 = OpQueueConversionZExt8;
-                        ara_req_d.eew_vs2        = eew_q[insn.varith_type.rs2];
+                        ara_req_d.eew_vs2        = data_eew(eew_q[insn.varith_type.rs2]);
                         ara_req_d.cvt_resize     = CVT_WIDE;
 
                         // Invalid conversion
@@ -1878,7 +1881,7 @@ endfunction
                       end
                       5'b00011: begin // VSEXT.VF8
                         ara_req_d.conversion_vs2 = OpQueueConversionSExt8;
-                        ara_req_d.eew_vs2        = eew_q[insn.varith_type.rs2];
+                        ara_req_d.eew_vs2        = data_eew(eew_q[insn.varith_type.rs2]);
                         ara_req_d.cvt_resize     = CVT_WIDE;
 
                         // Invalid conversion
@@ -3133,27 +3136,33 @@ endfunction
             // For memory operations: EMUL = LMUL * (EEW / SEW)
             // EEW is encoded in the instruction
             ara_req_d.emul = vlmul_e'(vtype_q.vlmul + (ara_req_d.vtype.vsew - vtype_q.vsew));
+            // A mask load or store always uses one register, regardless of LMUL.
+            if (ara_req_d.use_eew1)
+              ara_req_d.emul = LMUL_1;
 
             // Exception if EMUL > 8 or < 1/8
-            unique case ({vtype_q.vlmul[2], ara_req_d.emul[2]})
-              // The new emul is lower than the previous lmul
-              2'b01: begin
-                // But the new eew is greater than vsew
-                if (signed'(ara_req_d.vtype.vsew - vtype_q.vsew) > 0) begin
-                  illegal_insn     = 1'b1;
-                  acc_resp_o.resp_valid = 1'b1;
+            // Mask transfers do not use the ordinary element-width scaling rules.
+            if (!ara_req_d.use_eew1) begin
+              unique case ({vtype_q.vlmul[2], ara_req_d.emul[2]})
+                // The new emul is lower than the previous lmul
+                2'b01: begin
+                  // But the new eew is greater than vsew
+                  if (signed'(ara_req_d.vtype.vsew - vtype_q.vsew) > 0) begin
+                    illegal_insn     = 1'b1;
+                    acc_resp_o.resp_valid = 1'b1;
+                  end
                 end
-              end
-              // The new emul is greater than the previous lmul
-              2'b10: begin
-                // But the new eew is lower than vsew
-                if (signed'(ara_req_d.vtype.vsew - vtype_q.vsew) < 0) begin
-                  illegal_insn     = 1'b1;
-                  acc_resp_o.resp_valid = 1'b1;
+                // The new emul is greater than the previous lmul
+                2'b10: begin
+                  // But the new eew is lower than vsew
+                  if (signed'(ara_req_d.vtype.vsew - vtype_q.vsew) < 0) begin
+                    illegal_insn     = 1'b1;
+                    acc_resp_o.resp_valid = 1'b1;
+                  end
                 end
-              end
-              default:;
-            endcase
+                default:;
+              endcase
+            end
 
             // Instructions with an integer LMUL have extra constraints on the registers they can
             // access.
@@ -3255,7 +3264,7 @@ endfunction
             // These generate a request to Ara's backend
             ara_req_d.vs1       = insn.vmem_type.rd; // vs3 is encoded in the same position as rd
             ara_req_d.use_vs1   = 1'b1;
-            ara_req_d.eew_vs1   = eew_q[insn.vmem_type.rd]; // This is the vs1 EEW
+            ara_req_d.eew_vs1   = data_eew(eew_q[insn.vmem_type.rd]); // This is the vs1 EEW
             ara_req_d.vm        = insn.vmem_type.vm;
             ara_req_d.scalar_op = acc_req_i.rs1;
             ara_req_valid_d     = 1'b1;
@@ -3344,27 +3353,33 @@ endfunction
             // For memory operations: EMUL = LMUL * (EEW / SEW)
             // EEW is encoded in the instruction
             ara_req_d.emul = vlmul_e'(vtype_q.vlmul + (ara_req_d.vtype.vsew - vtype_q.vsew));
+            // A mask load or store always uses one register, regardless of LMUL.
+            if (ara_req_d.use_eew1)
+              ara_req_d.emul = LMUL_1;
 
             // Exception if EMUL > 8 or < 1/8
-            unique case ({vtype_q.vlmul[2], ara_req_d.emul[2]})
-              // The new emul is lower than the previous lmul
-              2'b01: begin
-                // But the new eew is greater than vsew
-                if (signed'(ara_req_d.vtype.vsew - vtype_q.vsew) > 0) begin
-                  illegal_insn     = 1'b1;
-                  acc_resp_o.resp_valid = 1'b1;
+            // Mask transfers do not use the ordinary element-width scaling rules.
+            if (!ara_req_d.use_eew1) begin
+                unique case ({vtype_q.vlmul[2], ara_req_d.emul[2]})
+                // The new emul is lower than the previous lmul
+                2'b01: begin
+                  // But the new eew is greater than vsew
+                  if (signed'(ara_req_d.vtype.vsew - vtype_q.vsew) > 0) begin
+                    illegal_insn     = 1'b1;
+                    acc_resp_o.resp_valid = 1'b1;
+                  end
                 end
-              end
-              // The new emul is greater than the previous lmul
-              2'b10: begin
-                // But the new eew is lower than vsew
-                if (signed'(ara_req_d.vtype.vsew - vtype_q.vsew) < 0) begin
-                  illegal_insn     = 1'b1;
-                  acc_resp_o.resp_valid = 1'b1;
+                // The new emul is greater than the previous lmul
+                2'b10: begin
+                  // But the new eew is lower than vsew
+                  if (signed'(ara_req_d.vtype.vsew - vtype_q.vsew) < 0) begin
+                    illegal_insn     = 1'b1;
+                    acc_resp_o.resp_valid = 1'b1;
+                  end
                 end
-              end
-              default:;
-            endcase
+                default:;
+              endcase
+            end
 
             // Instructions with an integer LMUL have extra constraints on the registers they can
             // access.
@@ -3417,7 +3432,7 @@ endfunction
                   illegal_insn     = 1'b1;
                 end
               endcase
-              ara_req_d.vtype.vsew = eew_q[ara_req_d.vs1]; // TODO: add test on vs1r for different element widths 
+              ara_req_d.vtype.vsew = data_eew(eew_q[ara_req_d.vs1]); // TODO: add test on vs1r for different element widths
               ara_req_d.vl = ara_req_d.vl >> ara_req_d.vtype.vsew;
               ara_req_d.vl_cluster = ara_req_d.vl << num_clusters_i;
               illegal_insn     = 1'b0;
@@ -3677,9 +3692,9 @@ endfunction
       // This operation is costly when occurs, so avoid it if possible
       if (ara_req_valid_d && !acc_resp_o.error) begin
         automatic rvv_instruction_t insn = rvv_instruction_t'(acc_req_i.insn.instr);
-        // Mask results are stored as packed bits in the EW8 layout.
-        automatic vew_e vd_eew = (ara_req_d.op inside
-          {[VMFEQ:VMSGTU], [VMSGT:VMSBC], [VMANDNOT:VMXNOR]}) ? EW8 : ara_req_d.vtype.vsew;
+        // Keep the packed layout tag in reshuffle metadata, and use its byte width for arithmetic.
+        automatic vew_e vd_eew = ((ara_req_d.op inside
+          {[VMFEQ:VMSGTU], [VMSGT:VMSBC], [VMANDNOT:VMXNOR]}) || ara_req_d.use_eew1) ? EW8_MASK : ara_req_d.vtype.vsew;
 
         // Is the instruction an in-lane one and could it be subject to reshuffling?
         in_lane_op = ara_req_d.op inside {[VADD:VMERGE]} || ara_req_d.op inside {[VREDSUM:VMSBC]} ||
@@ -3687,10 +3702,10 @@ endfunction
         // Annotate which registers need a reshuffle -> |vs1|vs2|vd|
         // Optimization: reshuffle vs1 and vs2 only if the operation is strictly in-lane
         // Optimization: reshuffle vd only if we are not overwriting the whole vector register!
-        reshuffle_req_d = {ara_req_d.use_vs1 && (ara_req_d.eew_vs1    != eew_q[ara_req_d.vs1]) && eew_valid_q[ara_req_d.vs1] && in_lane_op,
-                           ara_req_d.use_vs2 && (ara_req_d.eew_vs2    != eew_q[ara_req_d.vs2]) && eew_valid_q[ara_req_d.vs2] && in_lane_op,
-                           ara_req_d.use_vd  && (vd_eew != eew_q[ara_req_d.vd]) && eew_valid_q[ara_req_d.vd] &&
-                           vl_cluster_q != ((VLENB >> vd_eew) << num_clusters_i)};
+        reshuffle_req_d = {ara_req_d.use_vs1 && (ara_req_d.eew_vs1 != data_eew(eew_q[ara_req_d.vs1])) && eew_valid_q[ara_req_d.vs1] && in_lane_op,
+                           ara_req_d.use_vs2 && (ara_req_d.eew_vs2 != data_eew(eew_q[ara_req_d.vs2])) && eew_valid_q[ara_req_d.vs2] && in_lane_op,
+                           ara_req_d.use_vd  && (data_eew(vd_eew) != data_eew(eew_q[ara_req_d.vd])) && eew_valid_q[ara_req_d.vd] &&
+                           vl_cluster_q != ((VLENB >> data_eew(vd_eew)) << num_clusters_i)};
         
         // Prepare the information to reshuffle the vector registers during the next cycles
         // Reshuffle in the following order: vd, v2, v1. The order is arbitrary.
@@ -3735,6 +3750,61 @@ endfunction
           state_d = RESHUFFLE_ST;
         end
       end
+
+      // Convert population-count operands to mask layout, and restore it for ordinary users.
+      if (is_decoding && vl_cluster_q != 0 && !ara_req_d.is_mask_instr &&
+          !acc_resp_o.error && !illegal_insn) begin
+        automatic logic need_layout = 1'b0;
+        automatic logic [4:0] layout_reg = '0;
+        automatic vew_e layout_eew = EW8;
+        if (ara_req_d.op == VCPOP) begin
+          layout_eew = EW8_MASK;
+          if (!ara_req_d.vm && eew_q[VMASK] != EW8_MASK && eew_valid_q[VMASK]) begin
+            need_layout = 1'b1;
+            layout_reg = VMASK;
+          end else if (eew_q[ara_req_d.vs2] != EW8_MASK && eew_valid_q[ara_req_d.vs2]) begin
+            need_layout = 1'b1;
+            layout_reg = ara_req_d.vs2;
+          end
+        end else if (!(ara_req_d.op inside {[VMANDNOT:VMXNOR], VFIRST}) &&
+                     !ara_req_d.use_eew1) begin
+          if (ara_req_d.use_vs1 && (eew_q[ara_req_d.vs1] == EW8_MASK)) begin
+            need_layout = 1'b1;
+            layout_reg = ara_req_d.vs1;
+            // A store needs the data distributed for its memory element width.
+            layout_eew = is_vstore ? ara_req_d.vtype.vsew : ara_req_d.eew_vs1;
+          end else if (ara_req_d.use_vs2 && (eew_q[ara_req_d.vs2] == EW8_MASK)) begin
+            need_layout = 1'b1;
+            layout_reg = ara_req_d.vs2;
+            layout_eew = ara_req_d.eew_vs2;
+          end else if (ara_req_d.use_vd && (eew_q[ara_req_d.vd] == EW8_MASK) &&
+              !(ara_req_d.op inside {[VMFEQ:VMSGTU], [VMSGT:VMSBC]}) &&
+              vl_cluster_q != ((VLENB >> ara_req_d.vtype.vsew) << num_clusters_i)) begin
+            need_layout = 1'b1;
+            layout_reg = ara_req_d.vd;
+            layout_eew = ara_req_d.vtype.vsew;
+          end
+        end
+        if (need_layout) begin
+          // Inactive clusters must finish the same conversion before acknowledging the instruction.
+          ignore_zero_vl_check = 1'b1;
+          acc_resp_o.req_ready = 1'b0;
+          acc_resp_o.resp_valid = 1'b0;
+          ara_req_valid_d = 1'b0;
+          ara_req_d.use_vd = 1'b0;
+          mask_instr_cnt_d = mask_instr_cnt_q;
+          vs_buffer_d = layout_reg;
+          eew_old_buffer_d = eew_q[layout_reg];
+          eew_new_buffer_d = layout_eew;
+          // A single-register layout change uses the existing store/load/wait sequence.
+          reshuffle_req_d = '0;
+          rs_lmul_cnt_d = '0;
+          rs_lmul_cnt_limit_d = '0;
+          rs_mask_request_d = 1'b0;
+          if (!store_pending_i)
+            state_d = RESHUFFLE_ST;
+        end
+      end
     end
 
     // Raise an illegal instruction exception
@@ -3743,41 +3813,42 @@ endfunction
       ara_req_valid_d  = 1'b0;
     end
 
-    // Update the EEW
-    if (state_q != RESHUFFLE_LD && state_q != RESHUFFLE_ST && state_q != RESHUFFLE_WAIT) begin
-      if (ara_req_d.use_vd && ara_req_ready_i) begin
+    // Only an instruction being issued may change its destination's stored width and layout.
+    // A conversion updates its register metadata only after the reload completes.
+    if (!(state_q inside {RESHUFFLE_LD, RESHUFFLE_ST, RESHUFFLE_WAIT})) begin
+      if (ara_req_valid_d && ara_req_d.use_vd && ara_req_ready_i) begin
         if (ara_req_d.op inside {[VMFEQ:VMSGTU], [VMSGT:VMSBC], [VMANDNOT:VMXNOR]}) begin
-          // Mask is always stored in EW8 format
-          eew_d[ara_req_d.vd]       = EW8;
+          // Track packed mask storage without adding separate per-register layout bits.
+          eew_d[ara_req_d.vd]       = EW8_MASK;
           eew_valid_d[ara_req_d.vd] = 1'b1;
         end else unique case (ara_req_d.emul)
           LMUL_1: begin
             for (int i = 0; i < 1; i++) begin
-              eew_d[ara_req_d.vd + i]       = ara_req_d.vtype.vsew;
+              eew_d[ara_req_d.vd + i]       = ara_req_d.use_eew1 ? EW8_MASK : ara_req_d.vtype.vsew;
               eew_valid_d[ara_req_d.vd + i] = 1'b1;
             end
           end
           LMUL_2: begin
             for (int i = 0; i < 2; i++) begin
-              eew_d[ara_req_d.vd + i]       = ara_req_d.vtype.vsew;
+              eew_d[ara_req_d.vd + i]       = ara_req_d.use_eew1 ? EW8_MASK : ara_req_d.vtype.vsew;
               eew_valid_d[ara_req_d.vd + i] = 1'b1;
             end
           end
           LMUL_4: begin
             for (int i = 0; i < 4; i++) begin
-              eew_d[ara_req_d.vd + i]       = ara_req_d.vtype.vsew;
+              eew_d[ara_req_d.vd + i]       = ara_req_d.use_eew1 ? EW8_MASK : ara_req_d.vtype.vsew;
               eew_valid_d[ara_req_d.vd + i] = 1'b1;
             end
           end
           LMUL_8: begin
             for (int i = 0; i < 8; i++) begin
-              eew_d[ara_req_d.vd + i]       = ara_req_d.vtype.vsew;
+              eew_d[ara_req_d.vd + i]       = ara_req_d.use_eew1 ? EW8_MASK : ara_req_d.vtype.vsew;
               eew_valid_d[ara_req_d.vd + i] = 1'b1;
             end
           end
           default: begin // EMUL < 1
             for (int i = 0; i < 1; i++) begin
-              eew_d[ara_req_d.vd + i]       = ara_req_d.vtype.vsew;
+              eew_d[ara_req_d.vd + i]       = ara_req_d.use_eew1 ? EW8_MASK : ara_req_d.vtype.vsew;
               eew_valid_d[ara_req_d.vd + i] = 1'b1;
             end
           end

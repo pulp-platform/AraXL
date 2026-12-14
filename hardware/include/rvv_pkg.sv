@@ -21,11 +21,17 @@ package rvv_pkg;
     EW16   = 3'b001,
     EW32   = 3'b010,
     EW64   = 3'b011,
-    EW128  = 3'b100,
+    // Use this unsupported SEW encoding only to track packed mask storage internally.
+    EW8_MASK = 3'b100,
     EW256  = 3'b101,
     EW512  = 3'b110,
     EW1024 = 3'b111
   } vew_e;
+
+  // Packed mask bytes use EW8 in the datapath; the tag describes their cluster layout.
+  function automatic vew_e data_eew(input vew_e eew);
+    return eew == EW8_MASK ? EW8 : eew;
+  endfunction
 
   // Length multiplier
   typedef enum logic [2:0] {
