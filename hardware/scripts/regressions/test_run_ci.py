@@ -7,6 +7,7 @@
 import csv
 import fcntl
 import io
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -152,6 +153,41 @@ else:
                 self.assertEqual([p.name for p in self.logs.glob(f"{simulator}-*/*")
                                   if p.is_file()], ["run.log"])
                 self.assertEqual(list(self.root.glob("araxl-ci-*")), [])
+
+    def test_timeout_waits_for_simulator_children_after_launcher_exits(self):
+        spec = importlib.util.spec_from_file_location("run_ci", RUNNER)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        child = self.root / "child.py"
+        child.write_text("""import signal, sys, time
+from pathlib import Path
+def shutdown(*_):
+    time.sleep(0.3)
+    Path(sys.argv[1]).write_text('shutdown complete')
+    print('late simulator output', flush=True)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, shutdown)
+Path(sys.argv[2]).write_text('ready')
+time.sleep(30)
+""")
+        launcher = self.root / "launcher.py"
+        launcher.write_text("""import subprocess, sys, time
+from pathlib import Path
+subprocess.Popen(sys.argv[1:])
+while not Path(sys.argv[-1]).exists():
+    time.sleep(0.01)
+print('simulator ready', flush=True)
+time.sleep(30)
+""")
+        marker, ready = self.root / "stopped", self.root / "ready"
+        log = self.root / "timeout.log"
+        command = [sys.executable, str(launcher), sys.executable, str(child),
+                   str(marker), str(ready)]
+        status = runner.execute(command, self.root, log, timeout=1)
+        self.assertEqual(status, 124)
+        self.assertTrue(ready.exists(), log.read_text())
+        self.assertTrue(marker.exists(), "returned before simulator shutdown completed")
+        self.assertIn("late simulator output", log.read_text())
 
     def test_skip_build_requires_matching_configuration(self):
         result, _ = self.invoke("verilator", stage="build")

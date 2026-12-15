@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def execute(command, cwd, log, timeout=None):
@@ -34,11 +35,22 @@ def execute(command, cwd, log, timeout=None):
                 os.killpg(process.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+            # Launchers can exit before their simulator children finish shutting
+            # down. Keep the cwd and log alive until the whole group has stopped;
+            # otherwise late output can be attributed to the next application.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                process.poll()
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
             try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+            except ProcessLookupError:
+                pass
+            process.wait()
             if isinstance(interruption, KeyboardInterrupt):
                 raise
             return 124
@@ -178,7 +190,8 @@ def main():
     parser.add_argument("--vlen", type=int, required=True)
     parser.add_argument("--make", default="make")
     parser.add_argument("--questa-cmd", default="questa-2021.3")
-    parser.add_argument("--timeout", type=float, default=600)
+    parser.add_argument("--timeout", type=float, default=3600,
+                        help="wall-clock limit per application in seconds (default: 3600)")
     parser.add_argument("--build-timeout", type=float, default=1800)
     parser.add_argument("--questa-sim-time", default="100ms",
                         help="Questa simulated-time limit per application (default: 100ms)")

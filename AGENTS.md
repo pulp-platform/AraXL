@@ -61,14 +61,19 @@ These Python tests validate regression orchestration; they do not replace RTL si
 
 Sources are in `hardware/tb/unit/`. Add useful reproductions to the maintained suite; temporary test sources alone do not provide durable regression coverage.
 
+Register one testbench per DUT module, named `<module>_tb.sv`. Keep that module's scenario drivers in the same file and name directly driven RTL instances `dut` so the ownership check can identify them. Multiple instances of the same DUT may cover different configurations; supporting RTL dependencies do not become separate DUTs in that testbench. Use `run_tb_test.sh <module>` to run it individually.
+
 | Test | Main checks |
 | --- | --- |
-| `align_transition` | Unit-stride/indexed response transitions, retirement of the previous instruction's final beat, and downstream backpressure. |
+| `align_stage` | Unit-stride/indexed response transitions, retirement of the previous instruction's final beat, and downstream backpressure. |
 | `axi_inval_filter` | Per-burst invalidation coverage, repeated cache sets, line crossings, queued addresses, backpressure, and disabled coherence. |
-| `indexed_read` | Response stability, selected-cluster readiness, element order, partial final groups, and handshake conservation. |
-| `mask_transfer` | Mask-bit participation, inactive clusters, address barriers, data conservation, and backpressure. |
-| `reshuffle_dispatcher` | Reshuffle decisions across cluster counts, element widths, and partial versus complete register overwrites. |
-| `store_transition` | Queued unit-stride/indexed stores, width changes, tail preservation, data/strobe correctness, and backpressure. |
+| `global_ldst` | Response stability, selected-cluster readiness, element order, partial final groups, and handshake conservation. |
+| `shuffle_stage` | Mask-bit participation, inactive clusters, address barriers, data conservation, queued unit-stride/indexed stores, width changes, tail preservation, and backpressure. |
+| `ara_dispatcher` | Reshuffle decisions, mask decode and layout conversions, delayed responses, and runtime cluster configuration across element widths and tails. |
+| `acc_dispatcher` | Stalled accelerator requests, speculative/dispatched memory accounting, and release after completion. |
+| `masku` | Scalar mask results and native first-hit prefixes, operand delays, destination preservation, and result backpressure. |
+| `valu` | Scalar-only and ordinary vector reduction retirement, destination aliases, and delayed result grants. |
+| `sldu` | Reduction/broadcast ownership, partial cluster participation, ring backpressure, and lane return grants. |
 
 ## Exercise handshake and metadata boundaries
 

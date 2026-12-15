@@ -274,7 +274,8 @@ $(tests): rv%: $(app_path)/rv%
 
 # CI
 cluster_configs ?= 2 4
-ci_timeout ?= 600
+# Extended mask applications need longer at larger cluster counts.
+ci_timeout ?= 3600
 ci_build_timeout ?= 1800
 ci_questa_sim_time ?= 100ms
 ci_verilator_max_cycles ?= 100000000

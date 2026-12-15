@@ -5,7 +5,7 @@
 // Check buffered load ordering and the metadata of queued stores.
 
 `include "axi/typedef.svh"
-module align_transition_case #(parameter int C=2, parameter bit STALL=0)(output logic done);
+module align_stage_case #(parameter int C=2, parameter bit STALL=0)(output logic done);
   import ara_pkg::*;
   import rvv_pkg::*;
   localparam int Bytes=16*C;
@@ -192,13 +192,13 @@ module align_transition_case #(parameter int C=2, parameter bit STALL=0)(output 
     done=1;
   end
 endmodule
-module align_transition_tb;
+module align_stage_tb;
   wire [4:0] done;
-  align_transition_case #(.C(2)) c2(done[0]);
-  align_transition_case #(.C(2),.STALL(1)) c2_stall(done[1]);
-  align_transition_case #(.C(4)) c4(done[2]);
-  align_transition_case #(.C(8)) c8(done[3]);
-  align_transition_case #(.C(16)) c16(done[4]);
+  align_stage_case #(.C(2)) c2(done[0]);
+  align_stage_case #(.C(2),.STALL(1)) c2_stall(done[1]);
+  align_stage_case #(.C(4)) c4(done[2]);
+  align_stage_case #(.C(8)) c8(done[3]);
+  align_stage_case #(.C(16)) c16(done[4]);
   initial begin wait(&done); $finish; end
   initial begin #20000; $fatal(1,"timeout"); end
 endmodule

@@ -5,7 +5,7 @@
 // Check indexed response conservation and routing while the selected cluster stalls.
 
 `include "axi/typedef.svh"
-module indexed_read_case #(parameter int C = 2)(output logic done);
+module global_ldst_case #(parameter int C = 2)(output logic done);
   import ara_pkg::*;
   import rvv_pkg::*;
   localparam int Lanes = 4;
@@ -145,12 +145,12 @@ module indexed_read_case #(parameter int C = 2)(output logic done);
   end
 endmodule
 
-module indexed_read_tb;
+module global_ldst_tb;
   wire [3:0] done;
-  indexed_read_case #(.C(2)) c2(done[0]);
-  indexed_read_case #(.C(4)) c4(done[1]);
-  indexed_read_case #(.C(8)) c8(done[2]);
-  indexed_read_case #(.C(16)) c16(done[3]);
+  global_ldst_case #(.C(2)) c2(done[0]);
+  global_ldst_case #(.C(4)) c4(done[1]);
+  global_ldst_case #(.C(8)) c8(done[2]);
+  global_ldst_case #(.C(16)) c16(done[3]);
   initial begin wait (&done); $finish; end
   initial begin #30000; $fatal(1, "indexed read regression timeout"); end
 endmodule
