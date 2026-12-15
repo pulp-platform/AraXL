@@ -305,18 +305,16 @@ endfunction
   rvv_instruction_t slide_insn;
   elen_t slide_offset, slide_steps;
   int unsigned slide_vlmax_m1, slide_vlmax;
-  vlen_cluster_t cluster_round_elements;
-
-  assign cluster_round_elements = vlen_cluster_t'(NrLanes) << num_clusters_i;
-
+  
+  vlen_cluster_t total_lanes;
+  assign total_lanes = vlen_cluster_t'(NrLanes) << num_clusters_i;
+  
+  // Some signals for slide instructions
   assign slide_insn = rvv_instruction_t'(acc_req_i.insn.instr);
-  assign slide_offset = slide_insn.varith_type.func3 == OPIVI ?
-    elen_t'(slide_insn.varith_type.rs1) : acc_req_i.rs1;
-  assign slide_steps = slide_offset &
-    ((elen_t'(1) << slide_word_shift(vtype_q.vsew, NrLanes, num_clusters_i)) - 1);
+  assign slide_offset = slide_insn.varith_type.func3 == OPIVI ? elen_t'(slide_insn.varith_type.rs1) : acc_req_i.rs1;
+  assign slide_steps = slide_offset & ((elen_t'(1) << slide_word_shift(vtype_q.vsew, NrLanes, num_clusters_i)) - 1);
   assign slide_vlmax_m1 = (VLENB << num_clusters_i) >> vtype_q.vsew;
-  assign slide_vlmax = vtype_q.vlmul[2] ?
-    slide_vlmax_m1 >> (8 - int'(vtype_q.vlmul)) : slide_vlmax_m1 << int'(vtype_q.vlmul);
+  assign slide_vlmax = vtype_q.vlmul[2] ? slide_vlmax_m1 >> (8 - int'(vtype_q.vlmul)) : slide_vlmax_m1 << int'(vtype_q.vlmul);
 
   always_comb begin: p_decoder
     // Default values
@@ -1423,6 +1421,7 @@ endfunction
                         ara_req_d.vl      = 1;
                       end
                       5'b10000, 5'b10001: begin
+                        // VCPOP, VFIRST
                         // Both scalar mask operations first compute a local result, then
                         // hold the reduction request until the backend returns its result.
                         if (!mask_instr_cnt_q) begin
@@ -1450,8 +1449,8 @@ endfunction
                           ara_req_d.conversion_vs1 = OpQueueReductionZExt;
                           ara_req_d.cvt_resize     = resize_e'(2'b00);
                           ara_req_d.vl             = (vl_q != 0) ? NrLanes : 0;
-                          if (vl_cluster_q >= cluster_round_elements) begin
-                            ara_req_d.vl_cluster   = cluster_round_elements;
+                          if (vl_cluster_q >= total_lanes) begin
+                            ara_req_d.vl_cluster   = total_lanes;
                           end else begin
                             ara_req_d.vl_cluster   = ((vl_cluster_q + (NrLanes-1)) / NrLanes) * NrLanes;
                           end
@@ -1506,6 +1505,7 @@ endfunction
                     ara_req_d.use_vs1     = 1'b1;
                     case (insn.varith_type.rs1)
                       5'b00001, 5'b00010, 5'b00011: begin
+                        // VMSBF, VMSOF, VMSIF
                         // First-hit masks: local search, global minimum/broadcast, then
                         // write every active destination bit from that boundary.
                         if (insn.varith_type.rd == insn.varith_type.rs2 ||
@@ -1530,9 +1530,7 @@ endfunction
                           ara_req_d.conversion_vs1 = OpQueueReductionZExt;
                           ara_req_d.cvt_resize = CVT_SAME;
                           ara_req_d.vl = vl_q == 0 ? 0 : NrLanes;
-                          ara_req_d.vl_cluster = vl_cluster_q >= cluster_round_elements ?
-                              cluster_round_elements :
-                              ((vl_cluster_q + NrLanes - 1) / NrLanes) * NrLanes;
+                          ara_req_d.vl_cluster = vl_cluster_q >= total_lanes ? total_lanes : ((vl_cluster_q + NrLanes - 1) / NrLanes) * NrLanes;
                           ara_req_d.broadcast = ara_req_d.vl_cluster > NrLanes;
                           ara_req_d.is_mask_instr = 1'b1;
                           ara_req_d.vm = 1'b1;

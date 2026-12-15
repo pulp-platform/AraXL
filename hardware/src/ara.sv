@@ -235,9 +235,9 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      result_scalar_q = '0;
+      result_scalar_q <<= '0;
     end else begin
-      result_scalar_q = result_scalar_d;
+      result_scalar_q <= result_scalar_d;
     end
   end
 
