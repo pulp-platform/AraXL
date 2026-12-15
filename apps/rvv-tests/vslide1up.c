@@ -224,10 +224,10 @@ void TEST_CASE6(void) {
 
     asm volatile("vsetvli %0, %1, e64, m2, ta, ma" : "=r"(avl) : "r"(vl));
     asm volatile ("vle64.v v2, (%0)"::"r"(LONG_I64));
-    asm volatile ("vslide1up.vx v6, v2, %0"::"r"(a));
-    asm volatile ("vslide1up.vx v6, v2, %0"::"r"(a));
-    asm volatile ("vslide1up.vx v6, v2, %0"::"r"(a));
-    asm volatile ("vse64.v v6, (%0)"::"r"(res_64[i]));
+    asm volatile ("vslide1up.vx v8, v2, %0"::"r"(a));
+    asm volatile ("vslide1up.vx v8, v2, %0"::"r"(a));
+    asm volatile ("vslide1up.vx v8, v2, %0"::"r"(a));
+    asm volatile ("vse64.v v8, (%0)"::"r"(res_64[i]));
 
     // check results
     for (int idx = 0; idx < vl; idx++) {

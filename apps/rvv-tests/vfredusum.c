@@ -364,6 +364,11 @@ void test_back_to_back(int case_num, int vl) {
   FCMP(case_num, second, 2.0f * vl);
 }
 
+void TEST_CASE6(void) {
+  test_back_to_back(18, 28);
+  test_back_to_back(19, 32);
+}
+
 int main(void) {
   INIT_CHECK();
   enable_vec();
@@ -374,8 +379,7 @@ int main(void) {
   TEST_CASE3();
   TEST_CASE4();
   // TEST_CASE5();
-  test_back_to_back(18, 28);
-  test_back_to_back(19, 32);
+  TEST_CASE6();
 
   EXIT_CHECK();
 }

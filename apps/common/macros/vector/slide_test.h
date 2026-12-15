@@ -5,11 +5,13 @@
 #ifndef ARA_SLIDE_TEST_H
 #define ARA_SLIDE_TEST_H
 
+#include "common_test.h"
+#include "vector_macros.h"
 #include <stdbool.h>
 #include <string.h>
 
 #define SLIDE_BYTES (2 * NR_CLUSTERS * VLEN / 8)
-#define SLIDE_BUFFER __attribute__((aligned(4 * NR_LANES * NR_CLUSTERS), section(".l2")))
+#define SLIDE_BUFFER TEST_BUFFER
 
 typedef union {
   uint8_t e8[SLIDE_BYTES];
@@ -32,16 +34,7 @@ enum slide_form {
 };
 
 static size_t slide_set_vl(size_t avl, unsigned sew) {
-  size_t vl;
-#define SET_VL(width) asm volatile("vsetvli %0, %1, e" #width ", m2, tu, mu" : "=r"(vl) : "r"(avl))
-  switch (sew) {
-    case 8: SET_VL(8); break;
-    case 16: SET_VL(16); break;
-    case 32: SET_VL(32); break;
-    default: SET_VL(64); break;
-  }
-#undef SET_VL
-  return vl;
+  return test_set_vl(avl, sew == 8 || sew == 16 || sew == 32 ? sew : 64, 2);
 }
 
 static void slide_load(unsigned sew) {

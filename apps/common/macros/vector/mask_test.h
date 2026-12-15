@@ -5,6 +5,7 @@
 #ifndef MASK_TEST_H
 #define MASK_TEST_H
 
+#include "common_test.h"
 #include "vector_macros.h"
 
 // A mask occupies one register independently of SEW/LMUL. Reserve v8 for the
@@ -19,8 +20,7 @@
 #define MASK_TEST_WINDOW_BITS                                                  \
   ((MASK_TEST_BITS < MASK_TEST_TEST_BITS) ? MASK_TEST_BITS                     \
                                           : MASK_TEST_TEST_BITS)
-#define MASK_TEST_BUFFER                                                       \
-  __attribute__((aligned(4 * NR_LANES * NR_CLUSTERS), section(".l2")))
+#define MASK_TEST_BUFFER TEST_BUFFER
 #define MASK_TEST_RANDOM_CASES 64
 #define MASK_TEST_SEED UINT32_C(0x6d35a2c1)
 
@@ -55,31 +55,7 @@ static uint32_t mask_test_random(void) {
 }
 
 static size_t mask_test_set_vl(size_t avl, unsigned sew, unsigned lmul) {
-  size_t vl;
-#define MASK_SET(W, M)                                                         \
-  asm volatile("vsetvli %0, %1, e" #W ", m" #M ", tu, mu"                      \
-               : "=r"(vl)                                                      \
-               : "r"(avl)                                                      \
-               : "memory")
-#define MASK_WIDTH(W)                                                          \
-  case W:                                                                      \
-    if (lmul == 1) {                                                           \
-      MASK_SET(W, 1);                                                          \
-    } else {                                                                   \
-      MASK_SET(W, 8);                                                          \
-    }                                                                          \
-    break
-  switch (sew) {
-    MASK_WIDTH(8);
-    MASK_WIDTH(16);
-    MASK_WIDTH(32);
-    MASK_WIDTH(64);
-  default:
-    return 0;
-  }
-#undef MASK_WIDTH
-#undef MASK_SET
-  return vl;
+  return test_set_vl(avl, sew, lmul == 1 ? 1 : 8);
 }
 
 static void mask_test_load_masks(size_t bits) {
