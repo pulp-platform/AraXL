@@ -485,7 +485,6 @@ module lane import ara_pkg::*; import rvv_pkg::*; #(
   assign sldu_addrgen_operand_o       = sldu_addrgen_operand_opqueues;
 
   // ALU/MFPU to SLDU
-  //assign sldu_red_operand_valid_o = (sldu_issue_mux_sel_i == ALU_RED) ? sldu_alu_req_valid_o : sldu_mfpu_req_valid_o;
   assign sldu_red_operand_valid_o = (sldu_issue_mux_sel_i == ALU_RED) ? sldu_alu_req_valid_o : sldu_mfpu_req_valid_o;
 
   //////////////////

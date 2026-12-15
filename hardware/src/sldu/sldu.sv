@@ -681,8 +681,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   assign vfirst_idx_o = final_result_red_q;
   assign broadcast_valid_o = pe_req_i.broadcast ? broadcasting_q : 1'b0;
 
-  //assign sldu_red_pending_o = ((vinsn_commit.vfu == VFU_SlideUnit) ? 1'b1 : 1'b0) || ((vinsn_commit.vfu inside {VFU_Alu, VFU_MFpu}) && (commit_cnt_q != '0));
-  //assign sldu_red_pending_o = ((|pe_req_i.vl) && (pe_req_i.vfu == VFU_SlideUnit)) || (vinsn_issue_q.vfu == VFU_SlideUnit);
   assign sldu_red_pending_o = (vinsn_commit.vfu inside {VFU_Alu, VFU_MFpu}) && (commit_cnt_q != '0) || (broadcast_cnt_q != 0);
 
   elen_t [NrLanes-1:0] ring_data_prev_d, ring_data_prev_q;
@@ -1622,7 +1620,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     last_elem_byte_idx = shuffle_index((vinsn_ring.vl-1) << vinsn_ring.vtype.vsew, NrLanes, vinsn_ring.vtype.vsew);
     last_elem_offset = last_elem_byte_idx[2:0]; // Find offset within the 8B
     finish_last_result = 1'b0;
-    receive_ring_packet = fifo_ring_valid_inp; // && (/*(n_ring_in_q > 0)*/ || is_ring_reduction);
+    receive_ring_packet = fifo_ring_valid_inp;
     finish_without_ring_packet = !fifo_ring_valid_inp && (n_ring_in_q == 0);
 
     // An older result can occupy the queue while this slidedown word is still
