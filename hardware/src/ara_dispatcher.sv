@@ -1505,213 +1505,70 @@ endfunction
                     ara_req_d.use_vd_op   = 1'b0;
                     ara_req_d.use_vs1     = 1'b1;
                     case (insn.varith_type.rs1)
-                      5'b00001: begin   
-                        //VMSBF sets all bits before the idx found by VFIRST
+                      5'b00001, 5'b00010, 5'b00011: begin
+                        // First-hit masks: local search, global minimum/broadcast, then
+                        // write every active destination bit from that boundary.
+                        if (insn.varith_type.rd == insn.varith_type.rs2 ||
+                            (!insn.varith_type.vm && insn.varith_type.rd == VMASK) ||
+                            vstart_q != 0) illegal_insn = 1'b1;
+                        ara_req_d.use_vs1 = 1'b0;
                         if (mask_instr_cnt_q == 0) begin
-                          ara_req_d.op                = ara_pkg::VFIRST;
-                          ara_req_d.use_vs1           = 1'b0;
-                          ara_req_d.vtype.vsew        = EW8;
-                          ara_req_d.eew_vd_op         = EW64;
-                          // We operate on ceil(vl/8) bytes
-                          ara_req_d.vl                = (vl_q >> 3) + |vl_q[2:0];
-                          if (vl_q == 0) begin                                        // If vl_q = 0, it will not participate during reduction
-                            mask_instr_cnt_d          = 0;           
-                            ara_req_d.vl_cluster      = 0;
-                          end else begin
-                            ara_req_d.vl_cluster      = (vl_cluster_q >> 3) + |vl_cluster_q[2:0]; 
-                            mask_instr_cnt_d++; 
-                          end
-                          ara_req_d.vl_org            = vl_q;
-                          ara_req_d.vl_cluster_org    = vl_cluster_q;
-
-                        end else if (mask_instr_cnt_q == 1) begin
-                          ara_req_d.op                = ara_pkg::VREDMIN;
-                          ara_req_d.use_vs1           = 1'b0;
-                          // When executing masked instructions, vredmin operates on 64 bit elements
-                          ara_req_d.vtype.vsew        = EW64;
-                          ara_req_d.conversion_vs1    = OpQueueReductionZExt;
-                          ara_req_d.cvt_resize        = resize_e'(2'b00);
-                          if (vl_q == 0) begin
-                            ara_req_d.vl              = 0;
-                            mask_instr_cnt_d          = 1;
-                          end else begin
-                            ara_req_d.vl              = NrLanes;
-                            mask_instr_cnt_d          += 1;
-                          end
-                          if (vl_cluster_q >= cluster_round_elements) begin
-                            ara_req_d.vl_cluster      = cluster_round_elements;
-                          end else begin
-                            ara_req_d.vl_cluster      = ((vl_cluster_q + (NrLanes-1)) / NrLanes) * NrLanes;
-                          end
-                          // vfirst value must be broadcasted from cluster 0 to all other clusters
-                          // Broadcasting is not necessary when only cluster 0 participates
-                          if (ara_req_d.vl_cluster <= NrLanes) begin
-                            ara_req_d.broadcast       = 1'b0;
-                          end else begin
-                            ara_req_d.broadcast       = 1'b1;
-                          end
-                          ara_req_d.token             = ~ara_req_o.token;
-                          ara_req_d.is_mask_instr     = 1'b1;
-                          ara_req_d.vm = 1;
-                        end else if (mask_instr_cnt_q == 2) begin
-                          ara_req_d.op                = ara_pkg::VMXNOR;
-                          ara_req_d.eew_vs1           = EW8;
-                          ara_req_d.eew_vs2           = EW8;
-                          ara_req_d.eew_vd_op         = EW8;
-                          ara_req_d.vtype.vsew        = EW8;
-                          ara_req_d.use_vd_op         = 1'b1;
-                          ara_req_d.use_vd            = 1'b1;
-                          ara_req_d.vs1               = ara_req_d.vs2; 
-                          mask_instr_cnt_d            = 3; 
-                          if (ara_resp_i.resp == '1) begin              // no vfirst idx was found
-                            ara_req_d.vl_cluster      = '0;
-                            ara_req_d.vl              = '0;
-                          end else begin                                // calculate vl according to the vfirst idx
-                            ara_req_d.vl_cluster      = ara_resp_i.resp;
-                            ara_req_d.vl = cluster_local_vl(ara_req_d.vl_cluster, NrLanes,
-                                                            num_clusters_i, cluster_id_i);
+                          ara_req_d.op = VFIRST;
+                          ara_req_d.vtype.vsew = EW8;
+                          ara_req_d.eew_vd_op = EW64;
+                          ara_req_d.vl = (vl_q + 7) / 8;
+                          ara_req_d.vl_cluster = (vl_cluster_q + 7) / 8;
+                          ara_req_d.vl_org = vl_q;
+                          ara_req_d.vl_cluster_org = vl_cluster_q;
+                          mask_instr_cnt_d = vl_q == 0 ? 0 : 1;
+                        end else begin
+                          // Hold this request through both local and global
+                          // responses; only the latter supplies the boundary.
+                          ara_req_d.op = VREDMIN;
+                          ara_req_d.use_vs1 = 1'b0;
+                          ara_req_d.vtype.vsew = EW64;
+                          ara_req_d.conversion_vs1 = OpQueueReductionZExt;
+                          ara_req_d.cvt_resize = CVT_SAME;
+                          ara_req_d.vl = vl_q == 0 ? 0 : NrLanes;
+                          ara_req_d.vl_cluster = vl_cluster_q >= cluster_round_elements ?
+                              cluster_round_elements :
+                              ((vl_cluster_q + NrLanes - 1) / NrLanes) * NrLanes;
+                          ara_req_d.broadcast = ara_req_d.vl_cluster > NrLanes;
+                          ara_req_d.is_mask_instr = 1'b1;
+                          ara_req_d.vm = 1'b1;
+                          if (ara_resp_valid_i && mask_instr_cnt_q == 1)
+                            mask_instr_cnt_d = 2;
+                          if (ara_resp_valid_i && mask_instr_cnt_q == 2) begin
+                            case (insn.varith_type.rs1)
+                              5'b00001: ara_req_d.op = VMSBF;
+                              5'b00010: ara_req_d.op = VMSOF;
+                              default:  ara_req_d.op = VMSIF;
+                            endcase
+                            ara_req_d.scalar_op = ara_resp_i.resp;
+                            ara_req_d.use_vs2 = 1'b0;
+                            ara_req_d.use_vd = 1'b1;
+                            ara_req_d.use_vd_op = 1'b1;
+                            ara_req_d.eew_vd_op = EW64;
+                            ara_req_d.emul = LMUL_1;
+                            ara_req_d.vm = insn.varith_type.vm;
+                            ara_req_d.vl = vl_q;
+                            ara_req_d.vl_cluster = vl_cluster_q;
+                            ara_req_d.vl_org = vl_q;
+                            ara_req_d.vl_cluster_org = vl_cluster_q;
+                            ara_req_d.broadcast = 1'b0;
+                            acc_resp_o.req_ready = 1'b1;
+                            acc_resp_o.resp_valid = 1'b1;
+                            acc_resp_o.error = ara_resp_i.error;
+                            mask_instr_cnt_d = 0;
                           end
                         end
-                      end 
-
-                      5'b00010: begin 
-                        //VMSOF sets only the bit at the idx found by VFIRST
-                        if (mask_instr_cnt_q == 0) begin
-                          ara_req_d.op                = ara_pkg::VFIRST;
-                          ara_req_d.use_vs1           = 1'b0;
-                          ara_req_d.vtype.vsew        = EW8;
-                          ara_req_d.eew_vd_op         = EW64;
-                          // We operate on ceil(vl/8) bytes
-                          ara_req_d.vl                = (vl_q >> 3) + |vl_q[2:0];
-                          if (vl_q == 0) begin                                        // If vl_q = 0, it will not participate during reduction
-                            mask_instr_cnt_d          = 0; 
-                            ara_req_d.vl_cluster      = 0;  
-                          end else begin
-                            ara_req_d.vl_cluster      = (vl_cluster_q >> 3) + |vl_cluster_q[2:0];  
-                            mask_instr_cnt_d++; 
-                          end
-                          ara_req_d.vl_org            = vl_q;
-                          ara_req_d.vl_cluster_org    = vl_cluster_q;
-
-                        end else if (mask_instr_cnt_q == 1) begin
-                          ara_req_d.op                = ara_pkg::VREDMIN;
-                          ara_req_d.use_vs1           = 1'b0;
-                          // When executing masked instructions, vredmin operates on 64 bit elements
-                          ara_req_d.vtype.vsew        = EW64;
-                          ara_req_d.conversion_vs1    = OpQueueReductionZExt;
-                          ara_req_d.cvt_resize        = resize_e'(2'b00);
-                          if (vl_q == 0) begin
-                            ara_req_d.vl              = 0;
-                            mask_instr_cnt_d          = 1;
-                          end else begin
-                            ara_req_d.vl              = NrLanes;
-                            mask_instr_cnt_d          += 1;
-                          end
-                          if (vl_cluster_q >= cluster_round_elements) begin
-                            ara_req_d.vl_cluster      = cluster_round_elements;
-                          end else begin
-                            ara_req_d.vl_cluster      = ((vl_cluster_q + (NrLanes-1)) / NrLanes) * NrLanes;
-                          end
-
-                          // vfirst value must be broadcasted from cluster 0 to all other clusters
-                          // Broadcasting is not necessary when only cluster 0 participates
-                          if (ara_req_d.vl_cluster <= NrLanes) begin
-                            ara_req_d.broadcast       = 1'b0;
-                          end else begin
-                            ara_req_d.broadcast       = 1'b1;
-                          end
-                          ara_req_d.token             = ~ara_req_o.token;
-                          ara_req_d.is_mask_instr     = 1'b1;
-                          ara_req_d.vm = 1;
-                        end else if (mask_instr_cnt_q == 2) begin
-                          ara_req_d.op                = ara_pkg::VMXOR;
-                          ara_req_d.eew_vs1           = EW8;
-                          ara_req_d.eew_vs2           = EW8;
-                          ara_req_d.eew_vd_op         = EW8;
-                          ara_req_d.vtype.vsew        = EW8;
-                          ara_req_d.use_vd_op         = 1'b1;
-                          ara_req_d.use_vd            = 1'b1;
-                          ara_req_d.vs1               = ara_req_d.vs2; 
-                          mask_instr_cnt_d            = 3; 
-                          if (ara_resp_i.resp == '1) begin              // no vfirst idx was found
-                            ara_req_d.vl_cluster      = '0;
-                            ara_req_d.vl              = '0;
-                          end else begin                                // calculate vl according to the vfirst idx
-                            ara_req_d.vl_cluster      = ara_resp_i.resp + 1;
-                            ara_req_d.vl = cluster_local_vl(ara_req_d.vl_cluster, NrLanes,
-                                                            num_clusters_i, cluster_id_i);
-                          end 
+                        if (illegal_insn) begin
+                          mask_instr_cnt_d = 0;
+                          acc_resp_o.req_ready = 1'b1;
+                          acc_resp_o.resp_valid = 1'b1;
                         end
-                      end 
+                      end
 
-                      5'b00011: begin //VMSIF
-                        if (mask_instr_cnt_q == 0) begin
-                          ara_req_d.op                = ara_pkg::VFIRST;
-                          ara_req_d.use_vs1           = 1'b0;
-                          ara_req_d.vtype.vsew        = EW8;
-                          ara_req_d.eew_vd_op         = EW64;
-                          // We operate on ceil(vl/8) bytes
-                          ara_req_d.vl                = (vl_q >> 3) + |vl_q[2:0];
-                          if (vl_q == 0) begin                                        // If vl_q = 0, it will not participate during reduction
-                            mask_instr_cnt_d          = 0; 
-                            ara_req_d.vl_cluster      = 0;
-                          end else begin
-                            ara_req_d.vl_cluster      = (vl_cluster_q >> 3) + |vl_cluster_q[2:0];  
-                            mask_instr_cnt_d++;
-                          end
-                          ara_req_d.vl_org            = vl_q;
-                          ara_req_d.vl_cluster_org    = vl_cluster_q;
-
-                        end else if (mask_instr_cnt_q == 1) begin
-                          ara_req_d.op                = ara_pkg::VREDMIN;
-                          ara_req_d.use_vs1           = 1'b0;
-                          // When executing masked instructions, vredmin operates on 64 bit elements
-                          ara_req_d.vtype.vsew        = EW64;
-                          ara_req_d.conversion_vs1    = OpQueueReductionZExt;
-                          ara_req_d.cvt_resize        = resize_e'(2'b00);
-                          if (vl_q == 0) begin
-                            ara_req_d.vl              = 0;
-                            mask_instr_cnt_d          = 1;
-                          end else begin
-                            ara_req_d.vl              = NrLanes;
-                            mask_instr_cnt_d          += 1;
-                          end
-                          if (vl_cluster_q >= cluster_round_elements) begin
-                            ara_req_d.vl_cluster      = cluster_round_elements;
-                          end else begin
-                            ara_req_d.vl_cluster      = ((vl_cluster_q + (NrLanes-1)) / NrLanes) * NrLanes;
-                          end
-
-                          // vfirst value must be broadcasted from cluster 0 to all other clusters
-                          // Broadcasting is not necessary when only cluster 0 participates
-                          if (ara_req_d.vl_cluster <= NrLanes) begin
-                            ara_req_d.broadcast       = 1'b0;
-                          end else begin
-                            ara_req_d.broadcast       = 1'b1;
-                          end
-                          ara_req_d.token             = ~ara_req_o.token;
-                          ara_req_d.is_mask_instr     = 1'b1;
-                          ara_req_d.vm = 1;
-                        end else if (mask_instr_cnt_q == 2) begin
-                          ara_req_d.op                = ara_pkg::VMXNOR;
-                          ara_req_d.eew_vs1           = EW8;
-                          ara_req_d.eew_vs2           = EW8;
-                          ara_req_d.eew_vd_op         = EW8;
-                          ara_req_d.vtype.vsew        = EW8;
-                          ara_req_d.use_vd_op         = 1'b1;
-                          ara_req_d.use_vd            = 1'b1;
-                          ara_req_d.vs1               = ara_req_d.vs2; 
-                          mask_instr_cnt_d            = 3;
-                          if (ara_resp_i.resp == '1) begin              // no vfirst idx was found
-                            ara_req_d.vl_cluster      = '0;
-                            ara_req_d.vl              = '0;
-                          end else begin                                // calculate vl according to the vfirst idx
-                            ara_req_d.vl_cluster      = ara_resp_i.resp + 1;
-                            ara_req_d.vl = cluster_local_vl(ara_req_d.vl_cluster, NrLanes,
-                                                            num_clusters_i, cluster_id_i);
-                          end
-                        end
-                      end 
                       5'b10000: ara_req_d.op = ara_pkg::VIOTA;
                       5'b10001: ara_req_d.op = ara_pkg::VID;
 
@@ -3725,6 +3582,12 @@ endfunction
           end else if (eew_q[ara_req_d.vs2] != EW8_MASK && eew_valid_q[ara_req_d.vs2]) begin
             need_layout = 1'b1;
             layout_reg = ara_req_d.vs2;
+          end else if (slide_insn.varith_type.func3 == OPMVV &&
+              slide_insn.varith_type.func6 == 6'b010100 &&
+              (slide_insn.varith_type.rs1 inside {5'b00001, 5'b00010, 5'b00011}) &&
+              eew_valid_q[ara_req_d.vd] && eew_q[ara_req_d.vd] != EW8_MASK) begin
+            need_layout = 1'b1;
+            layout_reg = ara_req_d.vd;
           end
         end else if (!(ara_req_d.op inside {[VMANDNOT:VMXNOR], VFIRST}) &&
                      !ara_req_d.use_eew1) begin
@@ -3777,7 +3640,7 @@ endfunction
     // A conversion updates its register metadata only after the reload completes.
     if (!(state_q inside {RESHUFFLE_LD, RESHUFFLE_ST, RESHUFFLE_WAIT})) begin
       if (ara_req_valid_d && ara_req_d.use_vd && ara_req_ready_i) begin
-        if (ara_req_d.op inside {[VMFEQ:VMSGTU], [VMSGT:VMSBC], [VMANDNOT:VMXNOR]}) begin
+        if (ara_req_d.op inside {[VMFEQ:VMSGTU], [VMSGT:VMSBC], [VMANDNOT:VMXNOR], [VMSBF:VMSIF]}) begin
           // Track packed mask storage without adding separate per-register layout bits.
           eew_d[ara_req_d.vd]       = EW8_MASK;
           eew_valid_d[ara_req_d.vd] = 1'b1;

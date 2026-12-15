@@ -113,7 +113,7 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
     end: gen_masku_operand_ready
 
     assign masku_operand_b_i[lane]        = masku_operand_i[lane][1];
-    assign masku_operand_b_valid_i[lane]  = (vinsn_issue.op inside {[VMSBF:VID]}) ? '1 : masku_operand_valid_i[lane][1];
+    assign masku_operand_b_valid_i[lane]  = (vinsn_issue.op inside {[VIOTA:VID]}) ? '1 : masku_operand_valid_i[lane][1];
     assign masku_operand_ready_o[lane][1] = masku_operand_b_ready_o[lane];
 
     assign masku_operand_m_i[lane]        = masku_operand_i[lane][0];
@@ -259,7 +259,6 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
   logic  [NrLanes*DataWidth-1:0] masku_operand_vd;
   logic  [NrLanes*DataWidth-1:0] alu_src_idx, alu_src_idx_m;
   logic  [(8+$clog2(NrLanes))-1:0] iteration_count_d, iteration_count_q;
-  logic                          not_found_one_d, not_found_one_q;
 
   // Variables used to set bit for vmxor when calculating vmsof
 //  id_cluster_t target_cluster;                  // in which cluster the bit needs to be set
@@ -276,7 +275,6 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
       result_queue_cnt_q       <= '0;
       alu_result_f             <= '0;
       alu_result_ff            <= '0;
-      not_found_one_q          <= 1'b1;
       alu_operand_b_seq_f      <= '0;
       alu_operand_b_seq_ff     <= '0;
       iteration_count_q        <= '0;
@@ -285,11 +283,10 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
       result_queue_valid_q     <= result_queue_valid_d;
       result_queue_write_pnt_q <= result_queue_write_pnt_d;
       result_queue_read_pnt_m  <= result_queue_write_pnt_q;
-      result_queue_read_pnt_q  <= (vinsn_issue.op inside {[VMSBF:VID]}) ? result_queue_read_pnt_m : result_queue_read_pnt_d;
+      result_queue_read_pnt_q  <= (vinsn_issue.op inside {[VIOTA:VID]}) ? result_queue_read_pnt_m : result_queue_read_pnt_d;
       result_queue_cnt_q       <= result_queue_cnt_d;
       alu_result_f             <= (pe_req_ready_o) ? '0 : (!vinsn_issue.vm) ? alu_result_vm : alu_result_vm_seq;
       alu_result_ff            <= alu_result_f;
-      not_found_one_q          <= not_found_one_d;
       alu_operand_b_seq_f      <= (pe_req_ready_o) ? '0 : alu_operand_b_seq_m;
       alu_operand_b_seq_ff     <= alu_operand_b_seq_f;
       iteration_count_q        <= iteration_count_d;
@@ -416,7 +413,6 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
     bit_enable          = '0;
     bit_enable_shuffle  = '0;
     bit_enable_mask     = '0;
-    not_found_one_d     = pe_req_ready_o ? 1'b1 : not_found_one_q;
     alu_result_vm       = '0;
     alu_result_vm_m     = '0;
     alu_result_vm_seq   = '0;
@@ -524,7 +520,7 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
 
       // Mask generation
       unique case (vinsn_issue.op) inside
-        [VMSBF:VID] :
+        [VIOTA:VID] :
           if (&masku_operand_a_valid_i) begin
             unique case (vinsn_issue.vtype.vsew)
               EW8 : for (int i = 0; i < (DataWidth * NrLanes)/8; i++)
@@ -544,6 +540,26 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
 
       // Evaluate the instruction
       unique case (vinsn_issue.op) inside
+        [VMSBF:VMSIF]: begin
+          // The dispatcher supplies the global first-hit index. Generate the
+          // packed prefix directly, preserving disabled and tail bits from vd.
+          for (int bit_index = 0; bit_index < NrLanes*DataWidth; bit_index++) begin
+            automatic int local_bit = int'(vinsn_issue.vl - issue_cnt_q) + bit_index;
+            automatic int global_bit = ((local_bit / NrLanes) << num_clusters_i) * NrLanes +
+                int'(cluster_id_i) * NrLanes + local_bit % NrLanes;
+            automatic int physical_bit = 8*shuffle_index(bit_index/8, NrLanes, EW8) + bit_index%8;
+            automatic int lane = physical_bit / DataWidth;
+            automatic int offset = physical_bit % DataWidth;
+            alu_result[lane][offset] = masku_operand_b_i[lane][offset];
+            if (local_bit < vinsn_issue.vl &&
+                (vinsn_issue.vm || masku_operand_m_i[lane][offset]))
+              case (vinsn_issue.op)
+                VMSBF: alu_result[lane][offset] = elen_t'(global_bit) < vinsn_issue.scalar_op;
+                VMSOF: alu_result[lane][offset] = elen_t'(global_bit) == vinsn_issue.scalar_op;
+                default: alu_result[lane][offset] = elen_t'(global_bit) <= vinsn_issue.scalar_op;
+              endcase
+          end
+        end
         [VMANDNOT:VMXNOR]: begin
           automatic int target_cluster = (vinsn_issue.vl_cluster & cluster_round_mask) >> $clog2(NrLanes); // in which cluster the bit needs to be set
           automatic int target_lane    = (vinsn_issue.vl/(NrLanes*8))/8;                                                                    // in which lane the bit needs to be set
@@ -696,22 +712,6 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
             (masku_operand_b_i & ~bit_enable_shuffle);
             
         end
-        [VMSBF:VMSIF] : begin
-            if (&masku_operand_a_valid_i) begin
-                for (int i = 0; i < NrLanes * DataWidth; i++) begin
-                    if (alu_operand_b_seq[i] == 1'b0) begin
-                        alu_result_vm[i] = (vinsn_issue.op == VMSOF) ? 1'b0 : not_found_one_d;
-                    end else begin
-                        not_found_one_d = 1'b0;
-                        alu_result_vm[i] = (vinsn_issue.op == VMSBF) ? not_found_one_d : 1'b1;
-                        break;
-                    end
-                end
-                alu_result_vm_m = (!vinsn_issue.vm) ? alu_result_vm & bit_enable_mask : alu_result_vm;
-            end else begin
-                alu_result_vm = '0;
-            end
-        end
         VIOTA: begin
           if (&masku_operand_a_valid_i) begin
             alu_operand_b_seq_m = alu_operand_b_seq & bit_enable_mask;
@@ -828,7 +828,7 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
     end
 
     // alu_result propagation mux
-    if (vinsn_issue.op inside {[VMSBF:VID]})
+    if (vinsn_issue.op inside {[VIOTA:VID]})
       alu_result = alu_result_vm_seq;
 
   end: p_mask_alu
@@ -921,7 +921,7 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
     /////////////////////
 
     // Is there an instruction ready to be issued?
-    if (vinsn_issue_valid && !(vd_scalar(vinsn_issue.op))) begin
+    if (vinsn_issue_valid && !vd_scalar(vinsn_issue.op) && !(vinsn_issue.op inside {[VMSBF:VMSIF]})) begin
       // Is there place in the mask queue to write the mask operands?
       // Did we receive the mask bits on the MaskM channel?
       if (!vinsn_issue.vm && !mask_queue_full && &masku_operand_m_valid_i) begin
@@ -1066,8 +1066,10 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
       if (vinsn_issue.vfu == VFU_MaskUnit) begin
         // Is there place in the result queue to write the results?
         // Did we receive the operands?
-        if (!result_queue_full && &(masku_operand_a_valid_i | fake_a_valid) &&
-            (!vinsn_issue.use_vd_op || &masku_operand_b_valid_i)) begin
+        if (!result_queue_full &&
+            ((vinsn_issue.op inside {[VMSBF:VMSIF]}) || &(masku_operand_a_valid_i | fake_a_valid)) &&
+            (!vinsn_issue.use_vd_op || &masku_operand_b_valid_i) &&
+            (!(vinsn_issue.op inside {[VMSBF:VMSIF]}) || vinsn_issue.vm || &masku_operand_m_valid_i)) begin
           // How many elements are we committing in total?
           // Since we are committing bits instead of bytes, we carry out the following calculation
           // with ceil(vl/8) instead.
@@ -1087,7 +1089,9 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
 
           // Acknowledge the operands of this instruction.
           // At this stage, acknowledge only the first operand, "a", coming from the ALU/VMFpu.
-          masku_operand_a_ready_o = masku_operand_a_valid_i;
+          masku_operand_a_ready_o = (vinsn_issue.op inside {[VMSBF:VMSIF]}) ? '0 : masku_operand_a_valid_i;
+          if ((vinsn_issue.op inside {[VMSBF:VMSIF]}) && !vinsn_issue.vm)
+            masku_operand_m_ready_o = '1;
 
           // Store the result in the operand queue
           for (int unsigned lane = 0; lane < NrLanes; lane++) begin
@@ -1098,8 +1102,8 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
 
             result_queue_d[result_queue_write_pnt_q][lane] = '{
               wdata: result_queue_q[result_queue_write_pnt_q][lane].wdata | alu_result[lane],
-              be   : (vinsn_issue.op inside {[VMSBF:VID]}) ? '1 : be(element_cnt, EW8),
-              addr : (vinsn_issue.op inside {[VMSBF:VID]}) ? vaddr(vinsn_issue.vd, NrLanes) + ((vinsn_issue.vl - issue_cnt_q) >> (int'(EW64) - vinsn_issue.vtype.vsew)) : vaddr(vinsn_issue.vd, NrLanes) +
+              be   : (vinsn_issue.op inside {[VIOTA:VID]}) ? '1 : be(element_cnt, EW8),
+              addr : (vinsn_issue.op inside {[VIOTA:VID]}) ? vaddr(vinsn_issue.vd, NrLanes) + ((vinsn_issue.vl - issue_cnt_q) >> (int'(EW64) - vinsn_issue.vtype.vsew)) : vaddr(vinsn_issue.vd, NrLanes) +
                 (((vinsn_issue.vl - issue_cnt_q) / NrLanes / DataWidth)),
               id : vinsn_issue.id
             };
@@ -1131,7 +1135,7 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
               if (issue_cnt_q < NrLanes * DataWidth)
                 issue_cnt_d = '0;
             end
-          end else if (vinsn_issue.op inside {[VMSBF:VID]}) begin
+          end else if (vinsn_issue.op inside {[VIOTA:VID]}) begin
             result_queue_valid_d[result_queue_write_pnt_q] = {NrLanes{1'b1}};
 
             // Acknowledge the previous value of the destination vector register.
@@ -1178,7 +1182,7 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
     ///////////////////////////
     //// Masked Instruction ///
     ///////////////////////////
-    if (vinsn_commit_valid && vinsn_commit.op inside {[VMSBF:VID]}) begin
+    if (vinsn_commit_valid && vinsn_commit.op inside {[VIOTA:VID]}) begin
       if (&masku_operand_a_valid_i && (&masku_operand_m_valid_i || vinsn_issue.vm)) begin
         // if this is the last beat, commit the result to the scalar_result queue
         commit_cnt_d = commit_cnt_q - (1 << (int'(EW64) - vinsn_commit.vtype.vsew));

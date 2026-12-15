@@ -320,7 +320,7 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
       .sldu_result_gnt_o               (sldu_result_gnt[lane]               ),
       .sldu_result_final_gnt_o         (sldu_result_final_gnt[lane]         ),
       .sldu_red_pending_i              (sldu_red_pending                    ),
-      .sldu_red_completed_i            (pe_req.broadcast ? sldu_red_completed & broadcast_valid : sldu_red_completed),
+      .sldu_red_completed_i            (sldu_red_completed                  ),
       // Interface with the load unit
       .ldu_result_req_i                (ldu_result_req[lane]                ),
       .ldu_result_addr_i               (ldu_result_addr[lane]               ),
