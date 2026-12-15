@@ -3566,7 +3566,8 @@ endfunction
         end
       end
 
-      // Convert population-count operands to mask layout, and restore it for ordinary users.
+      // For masking instructions - VCPOP, VFIRST, etc. we need the register operand as well as 
+      // the mask register to be in EW8_MASK layout
       if (is_decoding && vl_cluster_q != 0 && !ara_req_d.is_mask_instr &&
           !acc_resp_o.error && !illegal_insn) begin
         automatic logic need_layout = 1'b0;
