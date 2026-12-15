@@ -221,6 +221,9 @@ ara_tests = vadd \
                vslide1up \
                vslide1down \
                vredsum \
+               vmsbf \
+               vmsof \
+               vmsif \
                vfirst \
                vcpop \
                vredand \

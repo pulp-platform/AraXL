@@ -5,6 +5,7 @@
 // Author: Matheus Cavalcante <matheusd@iis.ee.ethz.ch>
 //         Basile Bougenot <bbougenot@student.ethz.ch>
 
+#include "mask_test.h"
 #include "vector_macros.h"
 
 void TEST_CASE1() {
@@ -64,6 +65,30 @@ void TEST_CASE3() {
   VCMP_U8(7, v2, 11, 0, 0, 0, 0, 0, 0, 0);
 }
 
+static void vmsif_execute(unsigned masked, unsigned source_reg) {
+  if (source_reg == 31) {
+    if (masked)
+      asm volatile("vmsif.m v16, v31, v0.t" ::: "v16", "memory");
+    else
+      asm volatile("vmsif.m v16, v31" ::: "v16", "memory");
+  } else {
+    if (masked)
+      asm volatile("vmsif.m v16, v8, v0.t" ::: "v16", "memory");
+    else
+      asm volatile("vmsif.m v16, v8" ::: "v16", "memory");
+  }
+}
+
+static uint64_t vmsif_reference(size_t base, size_t first, size_t vl) {
+  size_t limit = first < vl ? first + 1 : vl;
+  size_t bits = limit > base ? limit - base : 0;
+  return bits >= 64 ? UINT64_MAX : (UINT64_C(1) << bits) - 1;
+}
+
+void TEST_CASE4(void) {
+  num_failed += mask_test_prefix_run("VMSIF", vmsif_execute, vmsif_reference);
+}
+
 int main(void) {
   INIT_CHECK();
   enable_vec();
@@ -71,5 +96,6 @@ int main(void) {
   TEST_CASE1();
   TEST_CASE2();
   TEST_CASE3();
+  TEST_CASE4();
   EXIT_CHECK();
 }

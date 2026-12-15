@@ -5,6 +5,7 @@
 // Author: Matheus Cavalcante <matheusd@iis.ee.ethz.ch>
 //         Basile Bougenot <bbougenot@student.ethz.ch>
 
+#include "mask_test.h"
 #include "vector_macros.h"
 
 void TEST_CASE1() {
@@ -147,6 +148,30 @@ void TEST_CASE5() {
   VCMP_U8(17, v2, 0x43);
 }
 
+static void vmsbf_execute(unsigned masked, unsigned source_reg) {
+  if (source_reg == 31) {
+    if (masked)
+      asm volatile("vmsbf.m v16, v31, v0.t" ::: "v16", "memory");
+    else
+      asm volatile("vmsbf.m v16, v31" ::: "v16", "memory");
+  } else {
+    if (masked)
+      asm volatile("vmsbf.m v16, v8, v0.t" ::: "v16", "memory");
+    else
+      asm volatile("vmsbf.m v16, v8" ::: "v16", "memory");
+  }
+}
+
+static uint64_t vmsbf_reference(size_t base, size_t first, size_t vl) {
+  (void)vl;
+  size_t bits = first > base ? first - base : 0;
+  return bits >= 64 ? UINT64_MAX : (UINT64_C(1) << bits) - 1;
+}
+
+void TEST_CASE6(void) {
+  num_failed += mask_test_prefix_run("VMSBF", vmsbf_execute, vmsbf_reference);
+}
+
 int main(void) {
   INIT_CHECK();
   enable_vec();
@@ -156,5 +181,6 @@ int main(void) {
   TEST_CASE3();
   TEST_CASE4();
   TEST_CASE5();
+  TEST_CASE6();
   EXIT_CHECK();
 }

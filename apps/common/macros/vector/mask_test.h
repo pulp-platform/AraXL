@@ -340,4 +340,167 @@ static unsigned mask_test_finish(unsigned expected_checks) {
   return 0;
 }
 
+// Shared vector-result fixture for the three first-hit mask instructions.
+// Instruction assembly and scalar word oracles are supplied by each .c file.
+typedef void (*mask_test_prefix_execute_t)(unsigned masked,
+                                           unsigned source_reg);
+typedef uint64_t (*mask_test_prefix_reference_t)(size_t base, size_t first,
+                                                 size_t vl);
+static mask_test_prefix_execute_t mask_test_prefix_execute;
+static mask_test_prefix_reference_t mask_test_prefix_reference;
+static size_t mask_test_prefix_first[2];
+
+static void mask_test_prefix_prepare(unsigned pattern) {
+  (void)pattern;
+  mask_test_prefix_first[0] = mask_test_prefix_first[1] = (size_t)-1;
+  for (size_t i = 0; i < MASK_TEST_WINDOW_BITS; ++i) {
+    unsigned a = (mask_test_source[i / 8] >> (i % 8)) & 1;
+    unsigned m = (mask_test_predicate[i / 8] >> (i % 8)) & 1;
+    if (a && mask_test_prefix_first[0] == (size_t)-1)
+      mask_test_prefix_first[0] = i;
+    if (a && m && mask_test_prefix_first[1] == (size_t)-1)
+      mask_test_prefix_first[1] = i;
+    if (mask_test_prefix_first[0] != (size_t)-1 &&
+        mask_test_prefix_first[1] != (size_t)-1)
+      break;
+  }
+}
+
+static uint8_t mask_test_prefix_initial(size_t byte, unsigned masked,
+                                        unsigned sew) {
+  return (byte + masked + sew / 8) & 1 ? 0xa5 : 0x5a;
+}
+
+static void mask_test_prefix_check_form(const mask_test_case_t *test,
+                                        unsigned masked, unsigned source_reg) {
+  // Observe a complete byte-distribution round. This keeps the mask-store
+  // transfer integral in every cluster while probing beyond the active prefix.
+  const size_t probe_round = 8 * NR_LANES * NR_CLUSTERS;
+  size_t probe = ((test->vl + 8 + probe_round - 1) / probe_round) * probe_round;
+  if (probe > MASK_TEST_BITS)
+    probe = MASK_TEST_BITS;
+  size_t bytes = test->pattern == MaskTestLayout ? MASK_TEST_BYTES : probe / 8;
+  uint64_t initial = mask_test_prefix_initial(0, masked, test->sew) == 0xa5
+                         ? UINT64_C(0x5aa55aa55aa55aa5)
+                         : UINT64_C(0xa55aa55aa55aa55a);
+  for (size_t w = 0; w < (bytes + 7) / 8; ++w)
+    __builtin_memcpy(mask_test_result + 8 * w, &initial, sizeof(initial));
+  // Layout cases also exercise preserving a destination loaded as ordinary
+  // data.
+  if (test->pattern == MaskTestLayout) {
+    mask_test_set_vl(MASK_TEST_BYTES / (test->sew / 8), test->sew, 1);
+#define LOAD_DEST(W)                                                           \
+  asm volatile("vle" #W ".v v16, (%0)" ::"r"(mask_test_result)                 \
+               : "v16", "memory")
+    switch (test->sew) {
+    case 8:
+      LOAD_DEST(8);
+      break;
+    case 16:
+      LOAD_DEST(16);
+      break;
+    case 32:
+      LOAD_DEST(32);
+      break;
+    default:
+      LOAD_DEST(64);
+      break;
+    }
+#undef LOAD_DEST
+  } else {
+    mask_test_set_vl(probe, 8, 8);
+    asm volatile("vlm.v v16, (%0)" ::"r"(mask_test_result) : "v16", "memory");
+  }
+  mask_test_set_vl(test->vl, test->sew, test->lmul);
+  mask_test_prefix_execute(masked, source_reg);
+  mask_test_set_vl(probe, 8, 8);
+  asm volatile("vsm.v v16, (%0)" ::"r"(mask_test_result) : "memory");
+  size_t first = test->pattern == MaskTestPair ? test->pair_bit + masked
+                                               : mask_test_prefix_first[masked];
+  if (first > test->vl)
+    first = test->vl;
+  size_t bad = probe / 8;
+  for (size_t w = 0; w < (probe + 63) / 64; ++w) {
+    size_t base = 64 * w;
+    unsigned n_active = base >= test->vl        ? 0
+                        : test->vl - base >= 64 ? 64
+                                                : test->vl - base;
+    unsigned n_probe = probe - base >= 64 ? 64 : probe - base;
+    uint64_t active =
+        n_active == 64 ? UINT64_MAX : (UINT64_C(1) << n_active) - 1;
+    uint64_t selected = mask_test_prefix_reference(base, first, test->vl);
+    uint64_t probed = n_probe == 64 ? UINT64_MAX : (UINT64_C(1) << n_probe) - 1;
+    uint64_t predicate;
+    __builtin_memcpy(&predicate, mask_test_predicate + 8 * w,
+                     sizeof(predicate));
+    uint64_t enabled = active & (masked ? predicate : UINT64_MAX);
+    uint64_t expected = (initial & ~enabled) | (selected & enabled);
+    uint64_t got;
+    __builtin_memcpy(&got, mask_test_result + 8 * w, sizeof(got));
+    // Check every active bit. Mask tail bits may be preserved or set to 1.
+    // Bytes beyond the mask store remain sentinels, including its partial word.
+    uint64_t mismatch = ((got ^ expected) & active) |
+                        (~got & initial & ~active & probed) |
+                        ((got ^ initial) & ~probed);
+    if (mismatch) {
+      if (mask_test_failures < 12)
+        printf("%s word=%lu masked=%u got=%lx expected=%lx active=%lx "
+               "first=%lu\n",
+               mask_test_name, (unsigned long)w, masked, (unsigned long)got,
+               (unsigned long)expected, (unsigned long)active,
+               (unsigned long)first);
+      bad = w * 8;
+      break;
+    }
+  }
+  mask_test_check(test,
+                  masked ? "masked prefix (first bad byte)"
+                         : "prefix (first bad byte)",
+                  bad, probe / 8);
+}
+
+static void mask_test_prefix_check_case(const mask_test_case_t *test) {
+  mask_test_prefix_check_form(test, 0, 8);
+  mask_test_prefix_check_form(test, 1, 8);
+}
+
+static void mask_test_prefix_maximum(void) {
+  size_t vl = mask_test_set_vl((size_t)-1, 8, 8);
+  mask_test_case_t test = {MaskTestMaximum, 8, 8, MASK_TEST_BITS, vl, 0};
+  mask_test_check(&test, "VLMAX", vl, MASK_TEST_BITS);
+  for (unsigned pattern = 0; pattern < 4; ++pattern) {
+    mask_test_fill(0, 0xff);
+    if (pattern == 1)
+      mask_test_source[0] = 1;
+    if (pattern >= 2)
+      mask_test_source[MASK_TEST_BYTES - 1] = 0x80;
+    if (pattern == 3)
+      for (size_t b = 0; b < MASK_TEST_BYTES; ++b)
+        mask_test_predicate[b] = 0;
+    mask_test_prefix_first[0] = pattern == 0 ? vl : pattern == 1 ? 0 : vl - 1;
+    mask_test_prefix_first[1] = pattern == 3 ? vl : mask_test_prefix_first[0];
+    mask_test_load_masks(MASK_TEST_BITS);
+    mask_test_prefix_check_case(&test);
+  }
+  // Mask operands are single registers even under m8; v31 is legal.
+  mask_test_set_vl(MASK_TEST_BITS, 8, 8);
+  asm volatile("vlm.v v31, (%0)" ::"r"(mask_test_source) : "v31", "memory");
+  mask_test_prefix_check_form(&test, 0, 31);
+  mask_test_prefix_check_form(&test, 1, 31);
+}
+
+static unsigned mask_test_prefix_run(const char *name,
+                                     mask_test_prefix_execute_t execute,
+                                     mask_test_prefix_reference_t reference) {
+  mask_test_prefix_execute = execute;
+  mask_test_prefix_reference = reference;
+  mask_test_begin(name);
+  mask_test_boundaries(mask_test_prefix_prepare, mask_test_prefix_check_case);
+  mask_test_prefix_maximum();
+  mask_test_pairs(mask_test_prefix_check_case);
+  mask_test_layout(mask_test_prefix_prepare, mask_test_prefix_check_case, 0);
+  return mask_test_finish(MASK_TEST_SCALAR_SWEEP_CHECKS + 11 +
+                          MASK_TEST_SCALAR_LAYOUT_CHECKS);
+}
+
 #endif
