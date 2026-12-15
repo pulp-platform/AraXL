@@ -19,6 +19,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
   ara_resp_t backend_resp = '0;
   // Delay transfer completion independently from the backend request response.
   logic store_complete = 0, rs_load_complete = 0;
+  logic store_pending = 0;
 
   ara_dispatcher #(.NrLanes(4)) dut (
     .clk_i(clk), .rst_ni(rst_n), .num_clusters_i(log_clusters),
@@ -28,7 +29,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     .ara_idle_i(1'b1), .fflags_ex_i('0), .fflags_ex_valid_i('0),
     .vxsat_flag_i('0), .alu_vxrm_o(), .core_st_pending_o(),
     .load_complete_i(1'b0), .store_complete_i(store_complete),
-    .rs_load_complete_i(rs_load_complete), .store_pending_i(1'b0));
+    .rs_load_complete_i(rs_load_complete), .store_pending_i(store_pending));
 
   function automatic logic [31:0] vle(input vew_e width, input logic [4:0] vd = 16);
     logic [31:0] funct3;
@@ -240,20 +241,35 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
       $fatal(1, "Reshuffle did not publish its completed layout");
   endtask
 
+  task automatic hold_layout_for_store(input int clusters, input int cluster);
+    repeat (4) begin
+      @(negedge clk);
+      if (backend_valid || resp.req_ready || resp.resp_valid ||
+          dut.mask_instr_cnt_d != dut.mask_instr_cnt_q)
+        $fatal(1, "Layout conversion escaped a pending store C=%0d cluster=%0d", clusters, cluster);
+    end
+    store_pending = 0;
+  endtask
+
   // A masked count converts v0 before vs2, even on clusters with zero local VL.
-  task automatic check_layout_round_trip(input int clusters, input int cluster, input bit first = 0, input int prefix = 0);
+  task automatic check_layout_round_trip(input int clusters, input int cluster,
+                                        input bit first = 0, input int prefix = 0,
+                                        input vew_e seed_width = EW32,
+                                        input vew_e store_width = EW16,
+                                        input bit delay_store = 0);
     rst_n = 0;
     req = '0;
     backend_resp_valid = 0;
     store_complete = 0;
     rs_load_complete = 0;
+    store_pending = 0;
     log_clusters = num_cluster_t'($clog2(clusters));
     cluster_id = id_cluster_t'(cluster);
     repeat (2) @(negedge clk);
     rst_n = 1;
     for (int r = 0; r <= (prefix ? 16 : 8); r += 8) begin
-      configure(4 * clusters, EW32);
-      req.insn.instr = vle(EW32, 5'(r));
+      configure(4 * clusters, seed_width);
+      req.insn.instr = vle(seed_width, 5'(r));
       req.req_valid = 1;
       @(negedge clk);
       backend_resp_valid = 1;
@@ -266,17 +282,21 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     req.insn.instr = ((prefix ? 32'h14 : 32'h10) << 26) | (8 << 20) |
                     ((prefix != 0 ? prefix : first ? 17 : 16) << 15) |
                     (2 << 12) | ((prefix ? 16 : 5) << 7) | 32'h57;
+    store_pending = delay_store;
     req.req_valid = 1;
-    finish_layout_reshuffle(clusters, 0, EW32, EW8_MASK);
-    finish_layout_reshuffle(clusters, 8, EW32, EW8_MASK);
-    if (prefix) finish_layout_reshuffle(clusters, 16, EW32, EW8_MASK);
+    if (delay_store) hold_layout_for_store(clusters, cluster);
+    finish_layout_reshuffle(clusters, 0, seed_width, EW8_MASK);
+    finish_layout_reshuffle(clusters, 8, seed_width, EW8_MASK);
+    if (prefix) finish_layout_reshuffle(clusters, 16, seed_width, EW8_MASK);
     // Stop before issuing the count; inspect the following ordinary store instead.
     req.req_valid = 0;
-    configure(4 * clusters, EW16);
-    // vse16.v v8, (x1)
-    req.insn.instr = (32'b1 << 25) | (1 << 15) | (5 << 12) | (8 << 7) | 32'h27;
+    configure(4 * clusters, store_width);
+    // Store v8 at the requested ordinary element width.
+    req.insn.instr = vle(store_width, 8) | 32'h20;
+    store_pending = delay_store;
     req.req_valid = 1;
-    finish_layout_reshuffle(clusters, 8, EW8_MASK, EW16);
+    if (delay_store) hold_layout_for_store(clusters, cluster);
+    finish_layout_reshuffle(clusters, 8, EW8_MASK, store_width);
     req.req_valid = 0;
   endtask
 
@@ -495,6 +515,17 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
         for (int kind = 1; kind <= 3; kind++)
           check_layout_round_trip(clusters, c, 1, kind);
         cases += 7;
+      end
+      // Equal byte widths still need a distribution change. Include inactive
+      // clusters and hold an older store before entering and leaving mask layout.
+      for (int edge_cluster = 0; edge_cluster < 2; edge_cluster++) begin
+        int c;
+        c = edge_cluster == 0 ? 0 : clusters - 1;
+        check_layout_round_trip(clusters, c, 0, 0, EW8, EW8, 1);
+        check_layout_round_trip(clusters, c, 1, 0, EW8, EW8, 1);
+        for (int kind = 1; kind <= 3; kind++)
+          check_layout_round_trip(clusters, c, 1, kind, EW8, EW8, 1);
+        cases += 5;
       end
       $display("RESHUFFLE DISPATCHER PASS C=%0d", clusters);
     end
