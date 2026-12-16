@@ -289,9 +289,8 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
         vinsn_running_d[pe_req.id] = 1'b0;
       end
 
-      // Native prefix generation uses old destination and predicate words
-      // directly in MASKU; it produces no lane ALU intermediate.
-      if (vfu_operation_d.op inside {[VMSBF:VMSIF]}) begin
+      // Native prefix operations read their operands directly in MASKU.
+      if (vfu_operation_d.op inside {[VMSBF:VIOTA]}) begin
         vfu_operation_valid_d = 1'b0;
         vinsn_done_d[pe_req.id] = 1'b1;
         vinsn_running_d[pe_req.id] = 1'b0;
@@ -724,6 +723,16 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
           end
 
           operand_request_push[MaskM] = !pe_req.vm;
+          if (pe_req.op == VIOTA) begin
+            // Each packed word holds ELEN mask bits per lane, independent of SEW.
+            operand_request_i[MaskB] = '{id: pe_req.id, vs: pe_req.vs2, eew: EW64,
+              vtype: pe_req.vtype, hazard: pe_req.hazard_vs2,
+              vl: (int'(pe_req.vl) + NrLanes*ELEN - 1) / (NrLanes*ELEN), default: '0};
+            operand_request_push[AluB] = 1'b0;
+            operand_request_push[MaskB] = 1'b1;
+            operand_request_i[MaskM].eew = EW64;
+            operand_request_i[MaskM].vl = operand_request_i[MaskB].vl;
+          end
         end
         VFU_None: begin
           operand_request_i[MaskB] = '{

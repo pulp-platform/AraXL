@@ -132,10 +132,20 @@ endfunction
   elen_t slide1_cnt_d;  
   elen_t slide1_cnt_q;
 
+  //////////////////////////////
+  // Vector mask instructions //
+  //////////////////////////////
+
   // Masked instructions (e.g. VCPOP, VFIRST, VMSBF, VMSIF, VMSOF) are performed by issuing 
   // several instructions in the dispatcher where this counter indicates at which stage we are
   // resp. which one is the next instruction
   logic [1:0] mask_instr_cnt_d, mask_instr_cnt_q;
+  logic iota_issued_d, iota_issued_q;
+  logic [3:0] iota_dest_regs;
+  vlen_cluster_t iota_elements_per_reg;
+
+  assign iota_dest_regs = vtype_q.vlmul[2] ? 4'd1 : 4'd1 << vtype_q.vlmul[1:0];
+  assign iota_elements_per_reg = vlen_cluster_t'(VLENB >> vtype_q.vsew) << num_clusters_i;
 
   // Save previous ara_req_ready_i for edge detection
   logic ara_req_valid_q;
@@ -154,10 +164,12 @@ endfunction
       ara_req_valid_q   <= 1'b0;
       slide1_cnt_q      <= 0;
       mask_instr_cnt_q  <= 0;
+      iota_issued_q     <= 1'b0;
     end else begin
 
       slide1_cnt_q        <= slide1_cnt_d;
       mask_instr_cnt_q    <= mask_instr_cnt_d;
+      iota_issued_q       <= iota_issued_d;
 
       if (ara_req_ready_i) begin             // Issue next request
         ara_req_o         <= ara_req_d;
@@ -370,6 +382,7 @@ endfunction
 
     slide1_cnt_d     = slide1_cnt_q;
     mask_instr_cnt_d = mask_instr_cnt_q;
+    iota_issued_d    = iota_issued_q;
 
     // Decrease counter of slide-by-1 instructions to be issued to achieve generic slide
     if (slide1_cnt_q != 0 && ara_req_valid_q && ara_req_ready_i) begin
@@ -1567,7 +1580,33 @@ endfunction
                         end
                       end
 
-                      5'b10000: ara_req_d.op = ara_pkg::VIOTA;
+                      5'b10000: begin
+                        // VIOTA
+                        automatic int vd = int'(insn.varith_type.rd);
+                        automatic int vs2 = int'(insn.varith_type.rs2);
+                        ara_req_d.op = ara_pkg::VIOTA;
+                        ara_req_d.use_vs1 = 1'b0;
+                        ara_req_d.use_vd = 1'b1;
+                        ara_req_d.emul = vtype_q.vlmul;
+                        ara_req_d.eew_vs2 = EW8;
+                        ara_req_d.vl = cluster_local_vl(vl_cluster_q, NrLanes, num_clusters_i, cluster_id_i);
+                        illegal_insn = vtype_q.vill || vstart_q != 0 ||
+                          (vd & (int'(iota_dest_regs) - 1)) != 0 ||
+                          (vs2 >= vd && vs2 < vd + int'(iota_dest_regs)) ||
+                          (!ara_req_d.vm && vd == int'(VMASK));
+
+                        // Wait for older writes and then for the whole iota writeback.
+                        // The regular scoreboard only records a group's base register.
+                        ara_req_valid_d = !illegal_insn && !iota_issued_q &&
+                          ara_idle_i && !ara_req_valid_o && ara_req_d.vl != 0;
+                        acc_resp_o.req_ready = illegal_insn || vl_cluster_q == 0 ||
+                          (ara_idle_i && !ara_req_valid_o && (iota_issued_q || ara_req_d.vl == 0));
+                        acc_resp_o.resp_valid = acc_resp_o.req_ready;
+                        if (acc_resp_o.req_ready) begin
+                          iota_issued_d = 1'b0;
+                          vstart_d = '0;
+                        end
+                      end
                       5'b10001: ara_req_d.op = ara_pkg::VID;
 
                     endcase
@@ -1576,21 +1615,23 @@ endfunction
                     ignore_zero_vl_check = 1'b0;
 
                     // Sign extend operands
-                    unique case (vtype_q.vsew)
-                      EW8: begin
-                        ara_req_d.conversion_vs2 = OpQueueConversionSExt8;
-                      end
-                      EW16: begin
-                        ara_req_d.conversion_vs2 = OpQueueConversionSExt4;
-                      end
-                      EW32: begin
-                        ara_req_d.conversion_vs2 = OpQueueConversionSExt2;
-                      end
-                      default:;
-                    endcase
+                    if (ara_req_d.op != VIOTA) begin 
+                      unique case (vtype_q.vsew)
+                        EW8: begin
+                          ara_req_d.conversion_vs2 = OpQueueConversionSExt8;
+                        end
+                        EW16: begin
+                          ara_req_d.conversion_vs2 = OpQueueConversionSExt4;
+                        end
+                        EW32: begin
+                          ara_req_d.conversion_vs2 = OpQueueConversionSExt2;
+                        end
+                        default:;
+                      endcase
+                    end
 
                     // Wait until the back-end answers to acknowledge those instructions
-                    if (ara_resp_valid_i) begin
+                    if (ara_req_d.op != VIOTA && ara_resp_valid_i) begin
                       if (mask_instr_cnt_d == 3) begin
                         acc_resp_o.req_ready   = 1'b1;
                         acc_resp_o.resp_valid  = 1'b1;
@@ -3505,7 +3546,7 @@ endfunction
 
       // Check if we need to reshuffle our vector registers involved in the operation
       // This operation is costly when occurs, so avoid it if possible
-      if (ara_req_valid_d && !acc_resp_o.error) begin
+      if (ara_req_valid_d && ara_req_d.op != VIOTA && !acc_resp_o.error) begin
         automatic rvv_instruction_t insn = rvv_instruction_t'(acc_req_i.insn.instr);
         // Keep the packed layout tag in reshuffle metadata, and use its byte width for arithmetic.
         automatic vew_e vd_eew = ((ara_req_d.op inside
@@ -3573,7 +3614,31 @@ endfunction
         automatic logic need_layout = 1'b0;
         automatic logic [4:0] layout_reg = '0;
         automatic vew_e layout_eew = EW8;
-        if (ara_req_d.op inside {[VCPOP:VFIRST]}) begin
+        if (ara_req_d.op == VIOTA) begin
+          if (!iota_issued_q && ara_idle_i && !ara_req_valid_o) begin
+            if (!ara_req_d.vm && eew_valid_q[VMASK] && eew_q[VMASK] != EW8_MASK) begin
+              need_layout = 1'b1;
+              layout_reg = VMASK;
+              layout_eew = EW8_MASK;
+            end else if (eew_valid_q[ara_req_d.vs2] && eew_q[ara_req_d.vs2] != EW8_MASK) begin
+              need_layout = 1'b1;
+              layout_reg = ara_req_d.vs2;
+              layout_eew = EW8_MASK;
+            end else begin
+              // Any partially written register must preserve its old bytes in the new layout.
+              for (int i = 0; i < 8; i++) begin
+                automatic logic [4:0] reg_idx = ara_req_d.vd + 5'(i);
+                if (!need_layout && i < iota_dest_regs && i * iota_elements_per_reg < vl_cluster_q &&
+                    (!ara_req_d.vm || (i+1) * iota_elements_per_reg > vl_cluster_q) &&
+                    eew_valid_q[reg_idx] && eew_q[reg_idx] != ara_req_d.vtype.vsew) begin
+                  need_layout = 1'b1;
+                  layout_reg = reg_idx;
+                  layout_eew = ara_req_d.vtype.vsew;
+                end
+              end
+            end
+          end
+        end else if (ara_req_d.op inside {[VCPOP:VFIRST]}) begin
           layout_eew = EW8_MASK;
           if (!ara_req_d.vm && eew_q[VMASK] != EW8_MASK && eew_valid_q[VMASK]) begin
             need_layout = 1'b1;
@@ -3638,7 +3703,16 @@ endfunction
     // Only an instruction being issued may change its destination's stored width and layout.
     // A conversion updates its register metadata only after the reload completes.
     if (!(state_q inside {RESHUFFLE_LD, RESHUFFLE_ST, RESHUFFLE_WAIT})) begin
-      if (ara_req_valid_d && ara_req_d.use_vd && ara_req_ready_i) begin
+      if (is_decoding && ara_req_d.op == VIOTA && !illegal_insn && !iota_issued_q &&
+          vl_cluster_q != 0 && ara_req_ready_i && (ara_req_valid_d || acc_resp_o.req_ready)) begin
+        iota_issued_d = ara_req_valid_d;
+        for (int i = 0; i < 8; i++) begin
+          if (i < iota_dest_regs && i * iota_elements_per_reg < vl_cluster_q) begin
+            eew_d[ara_req_d.vd + 5'(i)] = ara_req_d.vtype.vsew;
+            eew_valid_d[ara_req_d.vd + 5'(i)] = 1'b1;
+          end
+        end
+      end else if (ara_req_valid_d && ara_req_d.use_vd && ara_req_ready_i) begin
         if (ara_req_d.op inside {[VMFEQ:VMSGTU], [VMSGT:VMSBC], [VMANDNOT:VMXNOR], [VMSBF:VMSIF]}) begin
           // Track packed mask storage without adding separate per-register layout bits.
           eew_d[ara_req_d.vd]       = EW8_MASK;
@@ -3680,7 +3754,7 @@ endfunction
 
     // Any valid non-config instruction is a NOP if vl == 0, with some exceptions,
     // e.g. whole vector memory operations / whole vector register move
-    if (is_decoding && ((vl_q == '0 && !all_participate) || null_vslideup) && !is_config &&
+    if (is_decoding && ara_req_d.op != VIOTA && ((vl_q == '0 && !all_participate) || null_vslideup) && !is_config &&
       !ignore_zero_vl_check && !acc_resp_o.error && !(|reshuffle_req_d)) begin
       // If we are acknowledging a memory operation, we must tell Ariane that the memory
       // operation was resolved (to decrement its pending load/store counter)

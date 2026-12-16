@@ -2194,11 +2194,17 @@ package ara_pkg;
   endfunction : vfrsqrt7_fp64
 
   // Definitions for ring interconnect
+
+  typedef struct packed {
+    vlen_cluster_t count;
+    id_cluster_t dst_cluster;
+  } iota_carry_t;
   
   typedef struct packed {
     logic [ELEN-1:0] data;
     id_lane_t src_lane, dst_lane;
     id_cluster_t src_cluster, dst_cluster;
+    logic is_iota;
   } remote_data_t;
 
   function automatic logic find_ring_dir(id_cluster_t src, id_cluster_t dst, logic [cf_math_pkg::idx_width(MaxNrClusters)-1:0] numClusters);

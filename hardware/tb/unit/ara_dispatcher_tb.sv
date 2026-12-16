@@ -16,6 +16,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
   ara_req_t backend_req;
   logic backend_valid, backend_resp_valid;
   logic backend_ready = 1;
+  logic backend_idle = 1;
   ara_resp_t backend_resp = '0;
   // Delay transfer completion independently from the backend request response.
   logic store_complete = 0, rs_load_complete = 0;
@@ -26,7 +27,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     .cluster_id_i(cluster_id), .acc_req_i(req), .acc_resp_o(resp),
     .ara_req_o(backend_req), .ara_req_valid_o(backend_valid),
     .ara_req_ready_i(backend_ready), .ara_resp_i(backend_resp), .ara_resp_valid_i(backend_resp_valid),
-    .ara_idle_i(1'b1), .fflags_ex_i('0), .fflags_ex_valid_i('0),
+    .ara_idle_i(backend_idle), .fflags_ex_i('0), .fflags_ex_valid_i('0),
     .vxsat_flag_i('0), .alu_vxrm_o(), .core_st_pending_o(),
     .load_complete_i(1'b0), .store_complete_i(store_complete),
     .rs_load_complete_i(rs_load_complete), .store_pending_i(store_pending));
@@ -471,6 +472,61 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     req.req_valid = 0;
   endtask
 
+  task automatic check_iota(input int clusters);
+    rst_n = 0;
+    req = '0;
+    backend_ready = 1;
+    backend_resp_valid = 0;
+    log_clusters = num_cluster_t'($clog2(clusters));
+    cluster_id = '0;
+    repeat (2) @(negedge clk);
+    rst_n = 1;
+    configure(4*clusters+1, EW32);
+    // viota.m v16, v1, v0.t. A single mask source is legal at any LMUL.
+    req.insn.instr = (32'h14 << 26) | (1 << 20) | (16 << 15) | (2 << 12) | (16 << 7) | 32'h57;
+    req.req_valid = 1;
+    backend_idle = 0;
+    repeat (3) begin
+      @(negedge clk);
+      if (backend_valid || resp.req_ready) $fatal(1,"Iota issued ahead of older vector work");
+    end
+    backend_idle = 1;
+    @(negedge clk);
+    if (!backend_valid || resp.req_ready || backend_req.op != VIOTA || !backend_req.use_vd ||
+        backend_req.use_vs1 || !backend_req.use_vs2 || backend_req.emul != LMUL_8 ||
+        backend_req.vl != 5 || backend_req.vl_cluster != 4*clusters+1 || backend_req.vtype.vsew != EW32)
+      $fatal(1,"Bad iota decode C=%0d",clusters);
+    backend_idle = 0;
+    repeat (3) begin
+      @(negedge clk);
+      if (backend_valid || resp.req_ready) $fatal(1,"Iota reissued or retired before writeback");
+    end
+    backend_idle = 1;
+    #1;
+    if (!resp.req_ready || !resp.resp_valid || resp.error) $fatal(1,"Iota did not retire");
+    @(negedge clk);
+    req.req_valid = 0;
+
+    for (int kind = 0; kind < 4; kind++) begin
+      if (kind == 3) begin
+        req.insn.instr = (32'h008 << 20) | (1 << 15) | (1 << 12) | 32'h73;
+        req.rs1 = 1;
+        req.req_valid = 1;
+        @(negedge clk);
+      end
+      req.insn.instr = (32'h14 << 26) | (32'(kind != 2) << 25) |
+                       (32'(kind == 0 ? 21 : 1) << 20) | (16 << 15) | (2 << 12) |
+                       (32'(kind == 1 ? 17 : kind == 2 ? 0 : 16) << 7) | 32'h57;
+      req.req_valid = 1;
+      #1;
+      if (!resp.req_ready || !resp.resp_valid || !resp.error || dut.ara_req_valid_d)
+        $fatal(1,"Iota accepted illegal encoding kind=%0d",kind);
+      @(negedge clk);
+      req.req_valid = 0;
+    end
+    $display("PASS iota dispatcher: C=%0d decode and retirement",clusters);
+  endtask
+
   initial begin
     int cases;
     int lengths[13];
@@ -484,6 +540,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     check_mask_tag_is_not_sew();
     cases += 3;
     for (int clusters = 2; clusters <= 16; clusters *= 2) begin
+      check_iota(clusters);
       check_aliased_width_reshuffle(clusters);
       check_scalar_phases(clusters, 0, 17);
       check_scalar_phases(clusters, 1, 17);

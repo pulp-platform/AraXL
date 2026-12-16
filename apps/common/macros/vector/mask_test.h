@@ -465,9 +465,9 @@ static void mask_test_prefix_maximum(void) {
   mask_test_prefix_check_form(&test, 1, 31);
 }
 
-static unsigned mask_test_prefix_run(const char *name,
-                                     mask_test_prefix_execute_t execute,
-                                     mask_test_prefix_reference_t reference) {
+static inline unsigned mask_test_prefix_run(const char *name,
+                                            mask_test_prefix_execute_t execute,
+                                            mask_test_prefix_reference_t reference) {
   mask_test_prefix_execute = execute;
   mask_test_prefix_reference = reference;
   mask_test_begin(name);

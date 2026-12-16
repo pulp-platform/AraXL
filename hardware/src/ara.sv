@@ -442,6 +442,9 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
 
   // Interface with the Mask Unit
   logic sldu_mask_ready;
+  iota_carry_t iota_tx;
+  vlen_cluster_t iota_rx;
+  logic iota_tx_valid, iota_tx_ready, iota_rx_valid, iota_rx_ready;
 
   sldu #(
     .NrLanes(NrLanes),
@@ -458,6 +461,8 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .pe_vinsn_running_i      (pe_vinsn_running                 ),
     .pe_req_ready_o          (pe_req_ready[NrLanes+OffsetSlide]),
     .pe_resp_o               (pe_resp[NrLanes+OffsetSlide]     ),
+    .vfirst_idx_o            (vfirst_idx                       ),
+    .broadcast_valid_o       (broadcast_valid                  ),
     // Interface with the lanes
     .sldu_operand_queue_valid_i  (sldu_addrgen_operand_valid   ),
     .sldu_red_operand_valid_i    (sldu_red_operand_valid       ),
@@ -485,14 +490,16 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .sldu_ring_o             (ring_data_o), 
     .sldu_ring_valid_o       (ring_valid_o),
     .sldu_ring_ready_i       (ring_ready_i), 
-
     .sldu_ring_i             (ring_data_i),
     .sldu_ring_valid_i       (ring_valid_i),
     .sldu_ring_ready_o       (ring_ready_o),
-
-    .vfirst_idx_o            (vfirst_idx),
-    .broadcast_valid_o       (broadcast_valid)
-
+    // Interface with masku
+    .iota_tx_i               (iota_tx),
+    .iota_tx_valid_i         (iota_tx_valid),
+    .iota_tx_ready_o         (iota_tx_ready),
+    .iota_rx_o               (iota_rx),
+    .iota_rx_valid_o         (iota_rx_valid),
+    .iota_rx_ready_i         (iota_rx_ready)
   );
 
   assign sldu_completed_o = sldu_red_completed;
@@ -529,6 +536,13 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .masku_result_be_o       (masku_result_be                 ),
     .masku_result_gnt_i      (masku_result_gnt                ),
     .masku_result_final_gnt_i(masku_result_final_gnt          ),
+    // Interface with sldu
+    .iota_tx_o               (iota_tx),
+    .iota_tx_valid_o         (iota_tx_valid),
+    .iota_tx_ready_i         (iota_tx_ready),
+    .iota_rx_i               (iota_rx),
+    .iota_rx_valid_i         (iota_rx_valid),
+    .iota_rx_ready_o         (iota_rx_ready),
     // Interface with the VFUs
     .mask_o                  (mask                            ),
     .mask_valid_o            (mask_valid                      ),

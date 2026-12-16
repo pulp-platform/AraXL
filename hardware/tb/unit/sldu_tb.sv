@@ -16,6 +16,10 @@ module sldu_tb;
   logic [MaxClusters-1:0] ring_valid, ring_ready, ring_in_valid, ring_in_ready;
   remote_data_t [MaxClusters-1:0] ring_out, ring_in, packet_data;
   logic [MaxClusters-1:0] packet_valid;
+  iota_carry_t [MaxClusters-1:0] iota_tx;
+  vlen_cluster_t [MaxClusters-1:0] iota_rx;
+  logic [MaxClusters-1:0] iota_tx_valid = '0, iota_rx_ready = '0;
+  logic [MaxClusters-1:0] iota_tx_ready, iota_rx_valid;
   elen_t [MaxClusters-1:0] scalar;
   logic [MaxClusters-1:0][L-1:0] red_valid, operand_ready, grants, input_valid;
   logic [MaxClusters-1:0][NrVInsn-1:0] running;
@@ -44,6 +48,8 @@ module sldu_tb;
       .sldu_ring_valid_o(ring_valid[c]), .sldu_ring_ready_i(ring_ready[c]),
       .sldu_ring_i(ring_in[c]), .sldu_ring_valid_i(ring_in_valid[c]),
       .sldu_ring_ready_o(ring_in_ready[c]), .vfirst_idx_o(scalar[c]),
+      .iota_tx_i(iota_tx[c]), .iota_tx_valid_i(iota_tx_valid[c]), .iota_tx_ready_o(iota_tx_ready[c]),
+      .iota_rx_o(iota_rx[c]), .iota_rx_valid_o(iota_rx_valid[c]), .iota_rx_ready_i(iota_rx_ready[c]),
       .broadcast_valid_o(broadcast_valid[c]));
     always @(posedge clk)
       if (rst_n && c < cluster_count && broadcast_valid[c] && (|operand_ready[c] || |red_valid[c]))
@@ -138,6 +144,49 @@ module sldu_tb;
       $fatal(1,"Broadcast timeout or packet loss C=%0d active=%0d sends=%0d",cluster_count,active,sends);
     repeat(8) @(negedge clk);
   endtask
+
+  task automatic run_iota_ring;
+    remote_data_t [MaxClusters-1:0] saved;
+    logic [MaxClusters-1:0] held, expected, accepted;
+    held = '0;
+    expected = MaxClusters'((1<<cluster_count)-1);
+    @(negedge clk);
+    for (int c=0; c<cluster_count; c++)
+      iota_tx[c] = '{count: vlen_cluster_t'(257+c), dst_cluster: id_cluster_t'((c+1)%cluster_count)};
+    iota_tx_valid = expected;
+    for (int elapsed=0; elapsed<40; elapsed++) begin
+      @(posedge clk);
+      for (int c=0; c<cluster_count; c++) begin
+        if (held[c] && (!ring_valid[c] || ring_out[c] !== saved[c]))
+          $fatal(1,"Iota ring packet changed under backpressure");
+        if (iota_tx_valid[c] && iota_tx_ready[c] &&
+            (!ring_valid[c] || !ring_ready[c] || !ring_out[c].is_iota ||
+             ring_out[c].data != 257+c || ring_out[c].dst_cluster != (c+1)%cluster_count))
+          $fatal(1,"Iota transmit handshake did not send the expected packet");
+      end
+      held = ring_valid & ~ring_ready;
+      saved = ring_out;
+      accepted = iota_tx_valid & iota_tx_ready;
+      @(negedge clk);
+      iota_tx_valid &= ~accepted;
+      if (iota_rx_valid == expected) break;
+    end
+    repeat (3) begin
+      @(posedge clk);
+      if (iota_rx_valid != expected || |(ring_in_ready & expected) || |red_done)
+        $fatal(1,"Iota ring stalled C=%0d received=%h expected=%h ready=%h reductions=%h",
+          cluster_count,iota_rx_valid,expected,ring_in_ready,red_done);
+      for (int c=0; c<cluster_count; c++)
+        if (iota_rx[c] != 257+(c+cluster_count-1)%cluster_count)
+          $fatal(1,"Wrong iota count or destination C=%0d c=%0d",cluster_count,c);
+    end
+    @(negedge clk);
+    iota_rx_ready = expected;
+    @(negedge clk);
+    if (|iota_rx_valid || |iota_tx_valid) $fatal(1,"Iota lost or duplicated a carry");
+    iota_rx_ready = '0;
+  endtask
+
   initial begin
     // Keep the full ring available and reset it before changing its active
     // size. SLDU takes the configured cluster count at runtime.
@@ -157,6 +206,8 @@ module sldu_tb;
         run_case(count, 64'h7fff_ffff_ffff_ffff);
       end
       $display("PASS prefix broadcasts: C=%0d cases=%0d", cluster_count, 2*(cluster_count-1));
+      run_iota_ring();
+      $display("PASS iota ring: C=%0d carries=%0d", cluster_count, cluster_count);
     end
     $display("SLDU REGRESSION PASS");
     $finish;

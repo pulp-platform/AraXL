@@ -60,6 +60,13 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     input  remote_data_t sldu_ring_i,
     input  logic  sldu_ring_valid_i,
     output logic  sldu_ring_ready_o,
+    // Interface with masku
+    input  iota_carry_t iota_tx_i,
+    input  logic iota_tx_valid_i,
+    output logic iota_tx_ready_o,
+    output vlen_cluster_t iota_rx_o,
+    output logic iota_rx_valid_o,
+    input  logic iota_rx_ready_i,
 
     // Scalar result for vsfb, vsif and vsof
     output elen_t vfirst_idx_o,
@@ -666,17 +673,26 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   id_lane_t dst_lane;
   
   assign fifo_ring_inp = sldu_ring_i.data;
-  assign fifo_ring_valid_inp = sldu_ring_valid_i; 
-  assign sldu_ring_ready_o = fifo_ring_ready_out; 
+  assign fifo_ring_valid_inp = sldu_ring_valid_i && !sldu_ring_i.is_iota;
+  assign iota_rx_o = vlen_cluster_t'(sldu_ring_i.data);
+  assign iota_rx_valid_o = sldu_ring_valid_i && sldu_ring_i.is_iota;
+  assign sldu_ring_ready_o = sldu_ring_i.is_iota ? iota_rx_ready_i : fifo_ring_ready_out;
 
-  assign sldu_ring_o.data = fifo_ring_out;
-  assign sldu_ring_o.src_cluster = cluster_id_i;
-  assign sldu_ring_o.dst_cluster = dst_cluster;
-  assign sldu_ring_o.dst_lane = dst_lane;
-  assign sldu_ring_o.src_lane = src_lane;
+  remote_data_t slide_packet, iota_packet;
+  logic slide_tx_stalled_q, select_iota_tx;
+  assign slide_packet = '{data: fifo_ring_out, src_cluster: cluster_id_i,
+    dst_cluster: dst_cluster, dst_lane: dst_lane, src_lane: src_lane, is_iota: 1'b0};
+  assign iota_packet = '{data: elen_t'(iota_tx_i.count), src_cluster: cluster_id_i,
+    dst_cluster: iota_tx_i.dst_cluster, is_iota: 1'b1, default: '0};
 
-  assign sldu_ring_valid_o = fifo_ring_valid_out;
-  assign fifo_ring_ready_inp = sldu_ring_ready_i;
+  // Keep an already offered slide or reduction packet selected through a stall.
+  // MASKU likewise holds an offered carry until the ring accepts it.
+  assign select_iota_tx = iota_tx_valid_i && !slide_tx_stalled_q;
+  assign sldu_ring_o = select_iota_tx ? iota_packet : slide_packet;
+  assign sldu_ring_valid_o = select_iota_tx || fifo_ring_valid_out;
+  assign iota_tx_ready_o = select_iota_tx && sldu_ring_ready_i;
+  assign fifo_ring_ready_inp = !select_iota_tx && sldu_ring_ready_i;
+  `FF(slide_tx_stalled_q, !select_iota_tx && fifo_ring_valid_out && !sldu_ring_ready_i, 1'b0)
 
   assign vfirst_idx_o = final_result_red_q;
   assign broadcast_valid_o = pe_req_i.broadcast ? broadcasting_q : 1'b0;
