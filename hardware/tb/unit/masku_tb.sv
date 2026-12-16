@@ -45,8 +45,8 @@ module masku_tb;
   elen_t [L-1:0][NrMaskFUnits+1:0] operands;
   logic [L-1:0][NrMaskFUnits+1:0] valid, ready;
   logic [L-1:0] result_req, result_gnt = '1;
-  logic [L-1:0] iota_final_gnt;
-  bit testing_iota;
+  logic [L-1:0] vector_final_gnt;
+  bit testing_vector_result;
   elen_t [L-1:0] result_data;
   logic [L-1:0][ELENB-1:0] result_be;
   logic [L-1:0][9:0] result_addr;
@@ -64,7 +64,7 @@ module masku_tb;
     .masku_operand_ready_o(ready), .masku_result_req_o(result_req),
     .masku_result_id_o(), .masku_result_addr_o(result_addr), .masku_result_wdata_o(result_data),
     .masku_result_be_o(result_be), .masku_result_gnt_i(result_gnt),
-    .masku_result_final_gnt_i(testing_iota ? iota_final_gnt : result_gnt),
+    .masku_result_final_gnt_i(testing_vector_result ? vector_final_gnt : result_gnt),
     .iota_tx_o(iota_tx), .iota_tx_valid_o(iota_tx_valid), .iota_tx_ready_i(iota_tx_ready),
     .iota_rx_i(iota_rx), .iota_rx_valid_i(iota_rx_valid), .iota_rx_ready_o(iota_rx_ready),
     .mask_o(), .mask_valid_o(), .mask_valid_lane_o(), .lane_mask_ready_i('0),
@@ -72,7 +72,7 @@ module masku_tb;
 
   // Keep the instruction active until the mask unit reports completion.
   always @(posedge clk) begin
-    iota_final_gnt <= result_req & result_gnt;
+    vector_final_gnt <= result_req & result_gnt;
     if (!rst_n) running <= '0;
     else running <= (running | (req_valid && req_ready ? NrVInsn'(1) : '0)) & ~resp.vinsn_done;
   end
@@ -275,9 +275,10 @@ module masku_tb;
     repeat(3) @(negedge clk);
   endtask
 
-  task automatic run_iota_case(int vl, vew_e sew, bit masked, int pattern);
+  task automatic run_vector_result_case(int vl, vew_e sew, bit masked, int pattern,
+                                       ara_op_e op = VIOTA, int vstart = 0);
     int prefix[], b_word, m_word, rx_group, tx_group, written, elements_per_lane;
-    int local_vl, expected_writes, group_count, expected_sends, base;
+    int local_vl, local_start, expected_writes, group_count, expected_sends, base, words;
     bit seen[], held, finished;
     iota_carry_t saved;
     prefix = new[vl+1];
@@ -290,30 +291,34 @@ module masku_tb;
     for (int i = 0; i < vl; i++)
       prefix[i+1] = prefix[i] + int'(source_bit(i, pattern) && (!masked || predicate_bit(i, pattern)));
     local_vl = cluster_local_vl(vlen_cluster_t'(vl), L, log_clusters, id_cluster_t'(cluster_id));
+    local_start = cluster_local_vl(vlen_cluster_t'(vstart), L, log_clusters, id_cluster_t'(cluster_id));
+    if (local_start >= local_vl) return;
     group_count = (local_vl+L-1)/L;
-    if (group_count == 0) return;
+    words = (local_vl+WordBits-1)/WordBits;
     elements_per_lane = ELENB >> sew;
     expected_sends = 0;
     expected_writes = 0;
     for (int g = 0; g < group_count; g++) begin
       base = (g*cluster_count + cluster_id)*L;
-      expected_sends += int'(cluster_count > 1 && base+L < vl);
+      expected_sends += int'(op == VIOTA && cluster_count > 1 && base+L < vl);
       for (int lane = 0; lane < L; lane++)
-        if (base+lane < vl && (!masked || predicate_bit(base+lane, pattern))) expected_writes++;
+        if (base+lane >= vstart && base+lane < vl && (!masked || predicate_bit(base+lane, pattern)))
+          expected_writes++;
     end
-    rx_group = cluster_count == 1 ? group_count : int'(cluster_id == 0);
+    rx_group = (op == VID || cluster_count == 1) ? group_count : int'(cluster_id == 0);
 
     req = '0;
-    req.op = VIOTA;
+    req.op = op;
     req.vfu = VFU_MaskUnit;
     req.vm = !masked;
     req.vl = vlen_t'(local_vl);
     req.vl_cluster = vlen_cluster_t'(vl);
+    req.vstart = vlen_t'(local_start);
     req.vtype.vsew = sew;
-    testing_iota = 1;
+    testing_vector_result = 1;
     req_valid = 1;
     @(posedge clk);
-    if (!req_ready) $fatal(1,"MASKU busy at iota issue");
+    if (!req_ready) $fatal(1,"MASKU busy at %s issue",op.name());
     @(negedge clk);
     req_valid = 0;
 
@@ -323,7 +328,7 @@ module masku_tb;
       iota_rx = iota_rx_valid ? prefix[(rx_group*cluster_count + cluster_id)*L] : '0;
       valid = '0;
       for (int lane = 0; lane < L; lane++) begin
-        valid[lane][1] = b_word*WordBits < local_vl && cycle >= lane;
+        valid[lane][1] = op == VIOTA && b_word < words && cycle >= lane;
         valid[lane][0] = masked && m_word*WordBits < local_vl && cycle >= lane+9;
         result_gnt[lane] = cycle%7 > lane;
         for (int b = 0; b < ELEN; b++) begin
@@ -335,6 +340,8 @@ module masku_tb;
         end
       end
       @(posedge clk);
+      if (op == VID && (iota_rx_ready || iota_tx_valid || ready[0][1]))
+        $fatal(1,"VID used the carry interface or requested a source operand");
       if (ready[0][1] && valid[0][1]) b_word++;
       if (ready[0][0] && valid[0][0]) m_word++;
       if (iota_rx_ready && iota_rx_valid) rx_group++;
@@ -355,14 +362,15 @@ module masku_tb;
             int local_element = int'(result_addr[lane])*elements_per_lane*L +
               (deshuffle_index(lane*ELENB+offset, L, sew) >> sew);
             int index = (local_element/L*cluster_count+cluster_id)*L+local_element%L;
-            bit enabled = index < vl && (!masked || predicate_bit(index, pattern));
+            bit enabled = index >= vstart && index < vl && (!masked || predicate_bit(index, pattern));
+            elen_t value = op == VID ? elen_t'(index) : (index < vl ? elen_t'(prefix[index]) : '0);
             for (int b = 0; b < (1 << sew); b++) begin
               if (result_be[lane][offset+b] != enabled ||
-                  (enabled && result_data[lane][8*(offset+b) +: 8] != 8'(elen_t'(prefix[index]) >> (8*b))))
-                $fatal(1,"Wrong iota result C=%0d id=%0d VL=%0d EW=%0d i=%0d",cluster_count,cluster_id,vl,sew,index);
+                  (enabled && result_data[lane][8*(offset+b) +: 8] != 8'(value >> (8*b))))
+                $fatal(1,"Wrong %s result C=%0d id=%0d VL=%0d EW=%0d i=%0d",op.name(),cluster_count,cluster_id,vl,sew,index);
             end
             if (enabled) begin
-              if (seen[index]) $fatal(1,"Duplicate iota write");
+              if (seen[index]) $fatal(1,"Duplicate MASKU vector write");
               seen[index] = 1;
               written++;
             end
@@ -374,13 +382,13 @@ module masku_tb;
       if (finished) break;
     end
     if (!finished || written != expected_writes || tx_group != expected_sends || rx_group != group_count ||
-        b_word != (local_vl+WordBits-1)/WordBits || m_word != (masked ? b_word : 0))
-      $fatal(1,"Iota timed out or lost a handshake C=%0d id=%0d VL=%0d",cluster_count,cluster_id,vl);
+        b_word != (op == VIOTA ? words : 0) || m_word != (masked ? words : 0))
+      $fatal(1,"%s timed out or lost a handshake C=%0d id=%0d VL=%0d",op.name(),cluster_count,cluster_id,vl);
     result_gnt = '1;
     valid = '0;
     iota_rx_valid = 0;
     repeat (3) @(negedge clk);
-    testing_iota = 0;
+    testing_vector_result = 0;
   endtask
 
   task automatic run_config;
@@ -415,10 +423,14 @@ module masku_tb;
             run_prefix_case(prefix_lengths[n], bit'(masked), boundary, prefix_ops[op]);
     $display("PASS mask prefixes: C=%0d Id=%0d cases=240", cluster_count, cluster_id);
     for (int ew = 0; ew < 4; ew++) begin
-      run_iota_case(L*cluster_count+1, vew_e'(ew), 0, 6);
-      run_iota_case(263, vew_e'(ew), 0, 0);
-      run_iota_case(WordBits*cluster_count+L+1, vew_e'(ew), 1, 1);
-      run_iota_case(L*cluster_count+1, vew_e'(ew), 1, 7);
+      run_vector_result_case(L*cluster_count+1, vew_e'(ew), 0, 6);
+      run_vector_result_case(263, vew_e'(ew), 0, 0);
+      run_vector_result_case(WordBits*cluster_count+L+1, vew_e'(ew), 1, 1);
+      run_vector_result_case(L*cluster_count+1, vew_e'(ew), 1, 7);
+      run_vector_result_case(2*L*cluster_count+1, vew_e'(ew), 1, 1, VID);
+      run_vector_result_case(259, vew_e'(ew), 0, 0, VID, L+1);
+      run_vector_result_case(WordBits*cluster_count+L+1, vew_e'(ew), 1, 1, VID,
+                             WordBits*cluster_count-L-1);
     end
   endtask
 
@@ -428,7 +440,10 @@ module masku_tb;
     log_clusters = '0;
     repeat (3) @(negedge clk);
     rst_n = 1;
-    for (int ew = 0; ew < 4; ew++) run_iota_case(263, vew_e'(ew), 1, 1);
+    for (int ew = 0; ew < 4; ew++) begin
+      run_vector_result_case(263, vew_e'(ew), 1, 1);
+      run_vector_result_case(263, vew_e'(ew), 1, 1, VID, 253);
+    end
     $display("PASS iota MASKU: C=1 cases=4");
     // Cluster count and ID are runtime inputs to the DUT. Reuse one instance
     // and reset between configurations so no test inherits an earlier state.
@@ -443,6 +458,7 @@ module masku_tb;
       end
       $display("PASS masku: C=%0d scalar_cases=1064 prefix_cases=480", cluster_count);
       $display("PASS iota MASKU: C=%0d cases=32", cluster_count);
+      $display("PASS vid MASKU: C=%0d cases=24", cluster_count);
     end
     $display("MASKU REGRESSION PASS");
     $finish;

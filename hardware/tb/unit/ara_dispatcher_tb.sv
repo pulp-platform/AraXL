@@ -196,7 +196,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
       if (cycles > 20) $fatal(1, "No reshuffle store for v%0d", reg_index);
     end
     if (backend_req.vs1 != reg_index || backend_req.eew_vs1 != data_eew(old_layout) ||
-        backend_req.vtype.vsew != data_eew(old_layout) ||
+        backend_req.vtype.vsew != data_eew(old_layout) || backend_req.vstart != 0 ||
         backend_req.use_eew1 != (old_layout == EW8_MASK) ||
         backend_req.vl != (VLENB >> data_eew(old_layout)) ||
         backend_req.vl_cluster != (old_layout == EW8_MASK ? VLEN * clusters :
@@ -220,7 +220,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
       cycles++;
       if (cycles > 20) $fatal(1, "No reshuffle reload for v%0d", reg_index);
     end
-    if (backend_req.vd != reg_index || backend_req.vtype.vsew != data_eew(new_layout) ||
+    if (backend_req.vd != reg_index || backend_req.vtype.vsew != data_eew(new_layout) || backend_req.vstart != 0 ||
         backend_req.use_eew1 != (new_layout == EW8_MASK) ||
         backend_req.vl != (VLENB >> data_eew(new_layout)) ||
         backend_req.vl_cluster != (new_layout == EW8_MASK ? VLEN * clusters :
@@ -527,6 +527,76 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     $display("PASS iota dispatcher: C=%0d decode and retirement",clusters);
   endtask
 
+  task automatic check_vid(input int clusters);
+    logic [31:0] vid_encoding;
+    int start_index, first_dest_reg;
+    rst_n = 0;
+    req = '0;
+    backend_ready = 1;
+    backend_resp_valid = 0;
+    store_complete = 0;
+    rs_load_complete = 0;
+    store_pending = 0;
+    log_clusters = num_cluster_t'($clog2(clusters));
+    cluster_id = '0;
+    repeat (2) @(negedge clk);
+    rst_n = 1;
+    // Exercise the upper CSR bits wherever the architectural VLMAX permits it.
+    start_index = clusters > 2 ? 2*VLEN+3 : 5;
+    first_dest_reg = 16 + start_index / (VLENB * clusters);
+    configure(4*clusters, EW8);
+    // Seed the first register touched by VID in packed mask layout with vlm.v.
+    req.insn.instr = (32'b1 << 25) | (32'hb << 20) | (1 << 15) | (first_dest_reg << 7) | 32'h07;
+    req.req_valid = 1;
+    @(negedge clk);
+    backend_resp_valid = 1;
+    @(negedge clk);
+    backend_resp_valid = 0;
+    req.req_valid = 0;
+
+    configure(start_index+4*clusters+1, EW8);
+    req.insn.instr = (32'h008 << 20) | (1 << 15) | (1 << 12) | 32'h73;
+    req.rs1 = 64'(start_index);
+    req.req_valid = 1;
+    @(negedge clk);
+
+    // Masked vid.v v16 at LMUL=8. Nonzero vs2, bad vd alignment and masked
+    // vd=v0 are all reserved. A trap must preserve the pending vstart value.
+    vid_encoding = (32'h14 << 26) | (17 << 15) | (2 << 12) | 32'h57;
+    for (int kind = 0; kind < 3; kind++) begin
+      req.insn.instr = vid_encoding | (kind == 0 ? (1 << 20) | (16 << 7) :
+        kind == 1 ? (17 << 7) : 0);
+      #1;
+      if (!resp.req_ready || !resp.resp_valid || !resp.error || dut.ara_req_valid_d)
+        $fatal(1,"VID accepted reserved encoding kind=%0d",kind);
+      @(negedge clk);
+      if (dut.vstart_q != start_index) $fatal(1,"Illegal VID modified vstart");
+    end
+
+    req.insn.instr = vid_encoding | (16 << 7);
+    finish_layout_reshuffle(clusters, first_dest_reg, EW8_MASK, EW8);
+    if (dut.vstart_q != start_index) $fatal(1,"VID lost vstart during destination reshuffle");
+    @(negedge clk);
+    if (!backend_valid || resp.req_ready || backend_req.op != VID || !backend_req.use_vd ||
+        backend_req.use_vs1 || backend_req.use_vs2 || backend_req.use_vd_op || backend_req.vm ||
+        backend_req.emul != LMUL_8 || backend_req.vstart !=
+          cluster_local_vl(vlen_cluster_t'(start_index), 4, log_clusters, cluster_id))
+      $fatal(1,"Bad VID decode C=%0d",clusters);
+    backend_idle = 0;
+    repeat (2) begin
+      @(negedge clk);
+      if (backend_valid || resp.req_ready || dut.vstart_q != start_index)
+        $fatal(1,"VID reissued or retired before writeback");
+    end
+    backend_idle = 1;
+    #1;
+    if (!resp.req_ready || !resp.resp_valid || resp.error) $fatal(1,"VID did not retire");
+    @(negedge clk);
+    req.req_valid = 0;
+    if (dut.vstart_q != 0) $fatal(1,"VID did not clear vstart");
+    $display("PASS vid dispatcher: C=%0d decode and restart",clusters);
+  endtask
+
   initial begin
     int cases;
     int lengths[13];
@@ -541,6 +611,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     cases += 3;
     for (int clusters = 2; clusters <= 16; clusters *= 2) begin
       check_iota(clusters);
+      check_vid(clusters);
       check_aliased_width_reshuffle(clusters);
       check_scalar_phases(clusters, 0, 17);
       check_scalar_phases(clusters, 1, 17);

@@ -227,6 +227,7 @@ ara_tests = vadd \
                vfirst \
                vcpop \
                viota \
+               vid \
                vredand \
                vwredsum \
                vfredusum \

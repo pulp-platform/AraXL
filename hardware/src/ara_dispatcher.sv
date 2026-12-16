@@ -72,7 +72,8 @@ endfunction
   //  CSRs  //
   ////////////
 
-  vlen_t  vstart_d, vstart_q;
+  typedef logic [cf_math_pkg::idx_width(MAXVL*MaxNrClusters)-1:0] vstart_t;
+  vstart_t vstart_d, vstart_q;
   vlen_t  vl_d, vl_q;
   vlen_cluster_t vl_cluster_d, vl_cluster_q;
   vtype_t vtype_d, vtype_q;
@@ -140,12 +141,19 @@ endfunction
   // several instructions in the dispatcher where this counter indicates at which stage we are
   // resp. which one is the next instruction
   logic [1:0] mask_instr_cnt_d, mask_instr_cnt_q;
-  logic iota_issued_d, iota_issued_q;
-  logic [3:0] iota_dest_regs;
-  vlen_cluster_t iota_elements_per_reg;
+  logic masku_vector_issued_d, masku_vector_issued_q;
+  logic [3:0] masku_dest_regs;
+  vlen_cluster_t masku_elements_per_reg;
+  logic [7:0] masku_dest_written, masku_dest_partial;
 
-  assign iota_dest_regs = vtype_q.vlmul[2] ? 4'd1 : 4'd1 << vtype_q.vlmul[1:0];
-  assign iota_elements_per_reg = vlen_cluster_t'(VLENB >> vtype_q.vsew) << num_clusters_i;
+  assign masku_dest_regs = vtype_q.vlmul[2] ? 4'd1 : 4'd1 << vtype_q.vlmul[1:0];
+  assign masku_elements_per_reg = vlen_cluster_t'(VLENB >> vtype_q.vsew) << num_clusters_i;
+  for (genvar i = 0; i < 8; i++) begin : gen_masku_dest_range
+    assign masku_dest_written[i] = i < masku_dest_regs &&
+      i * masku_elements_per_reg < vl_cluster_q && vstart_q < (i+1) * masku_elements_per_reg;
+    assign masku_dest_partial[i] = vstart_q > i * masku_elements_per_reg ||
+      vl_cluster_q < (i+1) * masku_elements_per_reg;
+  end
 
   // Save previous ara_req_ready_i for edge detection
   logic ara_req_valid_q;
@@ -164,12 +172,12 @@ endfunction
       ara_req_valid_q   <= 1'b0;
       slide1_cnt_q      <= 0;
       mask_instr_cnt_q  <= 0;
-      iota_issued_q     <= 1'b0;
+      masku_vector_issued_q <= 1'b0;
     end else begin
 
       slide1_cnt_q        <= slide1_cnt_d;
       mask_instr_cnt_q    <= mask_instr_cnt_d;
-      iota_issued_q       <= iota_issued_d;
+      masku_vector_issued_q <= masku_vector_issued_d;
 
       if (ara_req_ready_i) begin             // Issue next request
         ara_req_o         <= ara_req_d;
@@ -382,7 +390,7 @@ endfunction
 
     slide1_cnt_d     = slide1_cnt_q;
     mask_instr_cnt_d = mask_instr_cnt_q;
-    iota_issued_d    = iota_issued_q;
+    masku_vector_issued_d = masku_vector_issued_q;
 
     // Decrease counter of slide-by-1 instructions to be issued to achieve generic slide
     if (slide1_cnt_q != 0 && ara_req_valid_q && ara_req_ready_i) begin
@@ -395,7 +403,7 @@ endfunction
     ara_req_d = '{
       vl           : vl_q,
       vl_cluster   : vl_cluster_q,
-      vstart       : vstart_q,
+      vstart       : vlen_t'(vstart_q),
       vtype        : vtype_q,
       emul         : vtype_q.vlmul,
       eew_vs1      : vtype_q.vsew,
@@ -443,6 +451,8 @@ endfunction
         ara_req_d.use_vs1      = 1'b1;
         ara_req_d.eew_vs1      = data_eew(eew_old_buffer_q);
         ara_req_d.is_reshuffle = 1'b1;
+        // A layout conversion copies the entire register, including prestart bytes.
+        ara_req_d.vstart       = '0;
         ara_req_d.vm           = 1;
         ara_req_d.scalar_op    = 64'h8FFF_0000;
         ara_req_valid_d        = 1'b1;
@@ -478,6 +488,7 @@ endfunction
         acc_resp_o.req_ready   = 1'b0;
         ara_req_d.scale_vl     = 1'b1;
         ara_req_d.is_reshuffle = 1'b1;
+        ara_req_d.vstart       = '0;
         ara_req_d.use_vd       = 1'b1;
         ara_req_d.vd           = vs_buffer_q;
         ara_req_d.vm           = 1;
@@ -1580,42 +1591,46 @@ endfunction
                         end
                       end
 
-                      5'b10000: begin
-                        // VIOTA
+                      5'b10000, 5'b10001: begin
+                        // VIOTA and VID return ordinary vector elements from MASKU.
                         automatic int vd = int'(insn.varith_type.rd);
                         automatic int vs2 = int'(insn.varith_type.rs2);
-                        ara_req_d.op = ara_pkg::VIOTA;
+                        automatic logic is_iota = insn.varith_type.rs1 == 5'b10000;
+                        ara_req_d.op = is_iota ? VIOTA : VID;
                         ara_req_d.use_vs1 = 1'b0;
+                        ara_req_d.use_vs2 = is_iota;
                         ara_req_d.use_vd = 1'b1;
                         ara_req_d.emul = vtype_q.vlmul;
                         ara_req_d.eew_vs2 = EW8;
                         ara_req_d.vl = cluster_local_vl(vl_cluster_q, NrLanes, num_clusters_i, cluster_id_i);
-                        illegal_insn = vtype_q.vill || vstart_q != 0 ||
-                          (vd & (int'(iota_dest_regs) - 1)) != 0 ||
-                          (vs2 >= vd && vs2 < vd + int'(iota_dest_regs)) ||
+                        ara_req_d.vstart = cluster_local_vl(
+                          (vstart_q < vl_cluster_q) ? vlen_cluster_t'(vstart_q) : vl_cluster_q,
+                          NrLanes, num_clusters_i, cluster_id_i);
+                        illegal_insn = vtype_q.vill ||
+                          (vd & (int'(masku_dest_regs) - 1)) != 0 ||
+                          (is_iota ? (vstart_q != 0 || (vs2 >= vd && vs2 < vd + int'(masku_dest_regs))) :
+                            vs2 != 0) ||
                           (!ara_req_d.vm && vd == int'(VMASK));
 
-                        // Wait for older writes and then for the whole iota writeback.
+                        // Wait for older writes and then for the whole MASKU writeback.
                         // The regular scoreboard only records a group's base register.
-                        ara_req_valid_d = !illegal_insn && !iota_issued_q &&
-                          ara_idle_i && !ara_req_valid_o && ara_req_d.vl != 0;
-                        acc_resp_o.req_ready = illegal_insn || vl_cluster_q == 0 ||
-                          (ara_idle_i && !ara_req_valid_o && (iota_issued_q || ara_req_d.vl == 0));
+                        ara_req_valid_d = !illegal_insn && !masku_vector_issued_q &&
+                          ara_idle_i && !ara_req_valid_o && ara_req_d.vstart < ara_req_d.vl;
+                        acc_resp_o.req_ready = illegal_insn || vstart_q >= vl_cluster_q ||
+                          (ara_idle_i && !ara_req_valid_o &&
+                            (masku_vector_issued_q || ara_req_d.vstart >= ara_req_d.vl));
                         acc_resp_o.resp_valid = acc_resp_o.req_ready;
-                        if (acc_resp_o.req_ready) begin
-                          iota_issued_d = 1'b0;
-                          vstart_d = '0;
-                        end
                       end
-                      5'b10001: ara_req_d.op = ara_pkg::VID;
 
                     endcase
-                    ara_req_d.vstart     = '0;
+                    if (ara_req_d.op != VID)
+                      ara_req_d.vstart = '0;
+                    
                     skip_lmul_checks     = 1'b1;
                     ignore_zero_vl_check = 1'b0;
 
                     // Sign extend operands
-                    if (ara_req_d.op != VIOTA) begin 
+                    if (!(ara_req_d.op inside {VIOTA, VID})) begin
                       unique case (vtype_q.vsew)
                         EW8: begin
                           ara_req_d.conversion_vs2 = OpQueueConversionSExt8;
@@ -1631,7 +1646,7 @@ endfunction
                     end
 
                     // Wait until the back-end answers to acknowledge those instructions
-                    if (ara_req_d.op != VIOTA && ara_resp_valid_i) begin
+                    if (!(ara_req_d.op inside {VIOTA, VID}) && ara_resp_valid_i) begin
                       if (mask_instr_cnt_d == 3) begin
                         acc_resp_o.req_ready   = 1'b1;
                         acc_resp_o.resp_valid  = 1'b1;
@@ -3324,7 +3339,7 @@ endfunction
                 case (riscv::csr_addr_t'(acc_req_i.insn.itype.imm))
                   // Only vstart can be written with CSR instructions.
                   riscv::CSR_VSTART: begin
-                    vstart_d          = acc_req_i.rs1;
+                    vstart_d          = vstart_t'(acc_req_i.rs1);
                     acc_resp_o.result = vstart_q;
                   end
                   riscv::CSR_VXRM: begin
@@ -3342,7 +3357,7 @@ endfunction
                 // Decode the CSR.
                 case (riscv::csr_addr_t'(acc_req_i.insn.itype.imm))
                   riscv::CSR_VSTART: begin
-                    vstart_d          = vstart_q | vlen_t'(acc_req_i.rs1);
+                    vstart_d          = vstart_q | vstart_t'(acc_req_i.rs1);
                     acc_resp_o.result = vstart_q;
                   end
                   riscv::CSR_VTYPE: begin
@@ -3375,7 +3390,7 @@ endfunction
                 // Decode the CSR.
                 case (riscv::csr_addr_t'(acc_req_i.insn.itype.imm))
                   riscv::CSR_VSTART: begin
-                    vstart_d          = vstart_q & ~vlen_t'(acc_req_i.rs1);
+                    vstart_d          = vstart_q & ~vstart_t'(acc_req_i.rs1);
                     acc_resp_o.result = vstart_q;
                   end
                   riscv::CSR_VTYPE: begin
@@ -3405,7 +3420,7 @@ endfunction
                 case (riscv::csr_addr_t'(acc_req_i.insn.itype.imm))
                   // Only vstart can be written with CSR instructions.
                   riscv::CSR_VSTART: begin
-                    vstart_d          = vlen_t'(acc_req_i.insn.itype.rs1);
+                    vstart_d          = vstart_t'(acc_req_i.insn.itype.rs1);
                     acc_resp_o.result = vstart_q;
                   end
                   riscv::CSR_VXRM: begin
@@ -3424,7 +3439,7 @@ endfunction
                 // Decode the CSR.
                 case (riscv::csr_addr_t'(acc_req_i.insn.itype.imm))
                   riscv::CSR_VSTART: begin
-                    vstart_d          = vstart_q | vlen_t'(acc_req_i.insn.itype.rs1);
+                    vstart_d          = vstart_q | vstart_t'(acc_req_i.insn.itype.rs1);
                     acc_resp_o.result = vstart_q;
                   end
                   riscv::CSR_VTYPE: begin
@@ -3454,7 +3469,7 @@ endfunction
                 // Decode the CSR.
                 unique case (riscv::csr_addr_t'(acc_req_i.insn.itype.imm))
                   riscv::CSR_VSTART: begin
-                    vstart_d          = vstart_q & ~vlen_t'(acc_req_i.insn.itype.rs1);
+                    vstart_d          = vstart_q & ~vstart_t'(acc_req_i.insn.itype.rs1);
                     acc_resp_o.result = vstart_q;
                   end
                   riscv::CSR_VTYPE: begin
@@ -3546,7 +3561,7 @@ endfunction
 
       // Check if we need to reshuffle our vector registers involved in the operation
       // This operation is costly when occurs, so avoid it if possible
-      if (ara_req_valid_d && ara_req_d.op != VIOTA && !acc_resp_o.error) begin
+      if (ara_req_valid_d && !(ara_req_d.op inside {VIOTA, VID}) && !acc_resp_o.error) begin
         automatic rvv_instruction_t insn = rvv_instruction_t'(acc_req_i.insn.instr);
         // Keep the packed layout tag in reshuffle metadata, and use its byte width for arithmetic.
         automatic vew_e vd_eew = ((ara_req_d.op inside
@@ -3614,13 +3629,14 @@ endfunction
         automatic logic need_layout = 1'b0;
         automatic logic [4:0] layout_reg = '0;
         automatic vew_e layout_eew = EW8;
-        if (ara_req_d.op == VIOTA) begin
-          if (!iota_issued_q && ara_idle_i && !ara_req_valid_o) begin
+        if (ara_req_d.op inside {VIOTA, VID}) begin
+          if (vstart_q < vl_cluster_q && !masku_vector_issued_q && ara_idle_i && !ara_req_valid_o) begin
             if (!ara_req_d.vm && eew_valid_q[VMASK] && eew_q[VMASK] != EW8_MASK) begin
               need_layout = 1'b1;
               layout_reg = VMASK;
               layout_eew = EW8_MASK;
-            end else if (eew_valid_q[ara_req_d.vs2] && eew_q[ara_req_d.vs2] != EW8_MASK) begin
+            end else if (ara_req_d.use_vs2 && eew_valid_q[ara_req_d.vs2] &&
+                eew_q[ara_req_d.vs2] != EW8_MASK) begin
               need_layout = 1'b1;
               layout_reg = ara_req_d.vs2;
               layout_eew = EW8_MASK;
@@ -3628,8 +3644,7 @@ endfunction
               // Any partially written register must preserve its old bytes in the new layout.
               for (int i = 0; i < 8; i++) begin
                 automatic logic [4:0] reg_idx = ara_req_d.vd + 5'(i);
-                if (!need_layout && i < iota_dest_regs && i * iota_elements_per_reg < vl_cluster_q &&
-                    (!ara_req_d.vm || (i+1) * iota_elements_per_reg > vl_cluster_q) &&
+                if (!need_layout && masku_dest_written[i] && (!ara_req_d.vm || masku_dest_partial[i]) &&
                     eew_valid_q[reg_idx] && eew_q[reg_idx] != ara_req_d.vtype.vsew) begin
                   need_layout = 1'b1;
                   layout_reg = reg_idx;
@@ -3700,14 +3715,19 @@ endfunction
       ara_req_valid_d  = 1'b0;
     end
 
+    if (is_decoding && ara_req_d.op inside {VIOTA, VID} && acc_resp_o.req_ready) begin
+      masku_vector_issued_d = 1'b0;
+      if (!illegal_insn || ara_req_d.op == VIOTA) vstart_d = '0;
+    end
+
     // Only an instruction being issued may change its destination's stored width and layout.
     // A conversion updates its register metadata only after the reload completes.
     if (!(state_q inside {RESHUFFLE_LD, RESHUFFLE_ST, RESHUFFLE_WAIT})) begin
-      if (is_decoding && ara_req_d.op == VIOTA && !illegal_insn && !iota_issued_q &&
-          vl_cluster_q != 0 && ara_req_ready_i && (ara_req_valid_d || acc_resp_o.req_ready)) begin
-        iota_issued_d = ara_req_valid_d;
+      if (is_decoding && ara_req_d.op inside {VIOTA, VID} && !illegal_insn && !masku_vector_issued_q &&
+          vstart_q < vl_cluster_q && ara_req_ready_i && (ara_req_valid_d || acc_resp_o.req_ready)) begin
+        masku_vector_issued_d = ara_req_valid_d;
         for (int i = 0; i < 8; i++) begin
-          if (i < iota_dest_regs && i * iota_elements_per_reg < vl_cluster_q) begin
+          if (masku_dest_written[i]) begin
             eew_d[ara_req_d.vd + 5'(i)] = ara_req_d.vtype.vsew;
             eew_valid_d[ara_req_d.vd + 5'(i)] = 1'b1;
           end
@@ -3754,7 +3774,8 @@ endfunction
 
     // Any valid non-config instruction is a NOP if vl == 0, with some exceptions,
     // e.g. whole vector memory operations / whole vector register move
-    if (is_decoding && ara_req_d.op != VIOTA && ((vl_q == '0 && !all_participate) || null_vslideup) && !is_config &&
+    if (is_decoding && !(ara_req_d.op inside {VIOTA, VID}) &&
+      ((vl_q == '0 && !all_participate) || null_vslideup) && !is_config &&
       !ignore_zero_vl_check && !acc_resp_o.error && !(|reshuffle_req_d)) begin
       // If we are acknowledging a memory operation, we must tell Ariane that the memory
       // operation was resolved (to decrement its pending load/store counter)
