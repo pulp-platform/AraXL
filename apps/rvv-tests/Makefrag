@@ -198,6 +198,9 @@ ara_tests = vadd \
                vmacc \
                vwmacc \
                vmv \
+               vmvxs \
+               vmvsx \
+               vmvnrr \
                vfadd \
                vfwadd \
                vfmul \
@@ -208,6 +211,8 @@ ara_tests = vadd \
                vfrsqrt7 \
                vfrec7 \
                vfmv \
+               vfmvfs \
+               vfmvsf \
                vfcvt \
                vfwcvt \
                vfncvt \
