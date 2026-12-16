@@ -7,28 +7,24 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "vector_macros.h"
 
 #define TEST_BUFFER                                                     \
   __attribute__((aligned(4 * NR_LANES * NR_CLUSTERS), section(".l2")))
 
-// Shared fixtures use integer LMUL 1, 2, or 8 and preserve tails/masked elements.
+// Select a vector configuration when the test supplies SEW or LMUL at runtime.
 // Return the actual VL; unsupported SEW/LMUL values leave vtype/VL unchanged.
 static inline size_t test_set_vl(size_t avl, unsigned sew, unsigned lmul) {
-  size_t vl;
-#define TEST_SET_VL(W, M)                                                   \
-  asm volatile("vsetvli %0, %1, e" #W ", m" #M ", tu, mu"                      \
-               : "=r"(vl)                                                      \
-               : "r"(avl)                                                      \
-               : "memory")
-#define TEST_SEW_CASE(W)                                                   \
-  case W:                                                                      \
-    switch (lmul) {                                                            \
-    case 1: TEST_SET_VL(W, 1); break;                                       \
-    case 2: TEST_SET_VL(W, 2); break;                                       \
-    case 8: TEST_SET_VL(W, 8); break;                                       \
-    default: return 0;                                                         \
-    }                                                                         \
-    break
+  // Keep zero AVL in a writable register to request VL=0 instead of VLMAX.
+  asm volatile ("" : "+r" (avl));
+#define TEST_SEW_CASE(W) \
+  case W: \
+    switch (lmul) { \
+    case 1: return VSET(avl, e##W, m1, tu, mu); \
+    case 2: return VSET(avl, e##W, m2, tu, mu); \
+    case 8: return VSET(avl, e##W, m8, tu, mu); \
+    default: return 0; \
+    }
   switch (sew) {
     TEST_SEW_CASE(8);
     TEST_SEW_CASE(16);
@@ -38,8 +34,6 @@ static inline size_t test_set_vl(size_t avl, unsigned sew, unsigned lmul) {
     return 0;
   }
 #undef TEST_SEW_CASE
-#undef TEST_SET_VL
-  return vl;
 }
 
 #endif

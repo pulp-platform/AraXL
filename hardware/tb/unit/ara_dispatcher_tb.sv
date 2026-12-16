@@ -597,6 +597,73 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     $display("PASS vid dispatcher: C=%0d decode and restart",clusters);
   endtask
 
+  task automatic check_register_moves(input int clusters);
+    rst_n = 0;
+    req = '0;
+    backend_ready = 1;
+    backend_resp_valid = 0;
+    backend_resp = '0;
+    log_clusters = num_cluster_t'($clog2(clusters));
+    cluster_id = '0;
+    repeat (2) @(negedge clk);
+    rst_n = 1;
+    configure(0, EW64);
+    // vmv.x.s x5, v8 must read one element even at VL=0.
+    req.insn.instr = (32'h10 << 26) | (1 << 25) | (8 << 20) | (2 << 12) | (5 << 7) | 32'h57;
+    req.req_valid = 1;
+    @(negedge clk);
+    if (!backend_valid || backend_req.op != VMVXS || backend_req.vl != 1 || resp.req_ready)
+      $fatal(1,"VMVXS did not read element zero at VL=0");
+    backend_resp.resp = 64'h1234_abcd_5678_ef01;
+    backend_resp_valid = 1;
+    #1;
+    if (!resp.req_ready || !resp.resp_valid || resp.result != backend_resp.resp)
+      $fatal(1,"VMVXS did not return the backend scalar");
+    @(negedge clk);
+    req.req_valid = 0;
+    backend_resp_valid = 0;
+    backend_resp = '0;
+
+    for (int c = 0; c < 2; c++) begin
+      cluster_id = id_cluster_t'(c);
+      configure(4*clusters+1, EW64);
+      for (int fp = 0; fp < 2; fp++) begin
+        req.insn.instr = (32'h10 << 26) | (1 << 25) | (1 << 15) |
+          (32'(fp == 0 ? OPMVX : OPFVF) << 12) | (16 << 7) | 32'h57;
+        req.req_valid = 1;
+        #1;
+        if (!resp.req_ready || resp.error || dut.ara_req_valid_d != (c == 0) ||
+            (c == 0 && (dut.ara_req_d.vl != 1 || dut.ara_req_d.emul != LMUL_1)))
+          $fatal(1,"Scalar insert issued on the wrong cluster or targeted a register group");
+        @(negedge clk);
+        req.req_valid = 0;
+        @(negedge clk);
+      end
+
+      // vmv2r.v v16, v8 with VL=0 and a start in the second cluster round.
+      configure(0, EW64);
+      req.insn.instr = (32'h008 << 20) | (1 << 15) | (1 << 12) | 32'h73;
+      req.rs1 = 64'(4*clusters+1);
+      req.req_valid = 1;
+      @(negedge clk);
+      req.insn.instr = (32'h27 << 26) | (1 << 25) | (8 << 20) | (1 << 15) |
+        (3 << 12) | (16 << 7) | 32'h57;
+      #1;
+      if (resp.error || !dut.ara_req_valid_d || dut.ara_req_d.op != VMVNR ||
+          dut.ara_req_d.vl != VLEN/32 || dut.ara_req_d.vl_cluster != clusters * VLEN/32 ||
+          dut.ara_req_d.vstart != (c == 0 ? 5 : 4))
+        $fatal(1,"Whole move lost its effective length or cluster-local start");
+      @(negedge clk);
+      @(negedge clk);
+      #1;
+      if (!resp.req_ready || !resp.resp_valid) $fatal(1,"Whole move did not retire");
+      @(negedge clk);
+      req.req_valid = 0;
+      if (dut.vstart_q != 0) $fatal(1,"Whole move did not clear vstart");
+    end
+    $display("PASS register move decode: C=%0d",clusters);
+  endtask
+
   initial begin
     int cases;
     int lengths[13];
@@ -610,6 +677,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     check_mask_tag_is_not_sew();
     cases += 3;
     for (int clusters = 2; clusters <= 16; clusters *= 2) begin
+      check_register_moves(clusters);
       check_iota(clusters);
       check_vid(clusters);
       check_aliased_width_reshuffle(clusters);

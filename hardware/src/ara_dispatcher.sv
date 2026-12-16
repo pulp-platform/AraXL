@@ -141,10 +141,12 @@ endfunction
   // several instructions in the dispatcher where this counter indicates at which stage we are
   // resp. which one is the next instruction
   logic [1:0] mask_instr_cnt_d, mask_instr_cnt_q;
-  logic masku_vector_issued_d, masku_vector_issued_q;
+  logic vector_move_issued_d, vector_move_issued_q;
   logic [3:0] masku_dest_regs;
   vlen_cluster_t masku_elements_per_reg;
   logic [7:0] masku_dest_written, masku_dest_partial;
+  logic [7:0] whole_move_dest_written;
+  vlen_cluster_t whole_move_reg_elems;
 
   assign masku_dest_regs = vtype_q.vlmul[2] ? 4'd1 : 4'd1 << vtype_q.vlmul[1:0];
   assign masku_elements_per_reg = vlen_cluster_t'(VLENB >> vtype_q.vsew) << num_clusters_i;
@@ -172,12 +174,12 @@ endfunction
       ara_req_valid_q   <= 1'b0;
       slide1_cnt_q      <= 0;
       mask_instr_cnt_q  <= 0;
-      masku_vector_issued_q <= 1'b0;
+      vector_move_issued_q <= 1'b0;
     end else begin
 
       slide1_cnt_q        <= slide1_cnt_d;
       mask_instr_cnt_q    <= mask_instr_cnt_d;
-      masku_vector_issued_q <= masku_vector_issued_d;
+      vector_move_issued_q <= vector_move_issued_d;
 
       if (ara_req_ready_i) begin             // Issue next request
         ara_req_o         <= ara_req_d;
@@ -390,7 +392,9 @@ endfunction
 
     slide1_cnt_d     = slide1_cnt_q;
     mask_instr_cnt_d = mask_instr_cnt_q;
-    masku_vector_issued_d = masku_vector_issued_q;
+    vector_move_issued_d = vector_move_issued_q;
+    whole_move_dest_written = '0;
+    whole_move_reg_elems = '0;
 
     // Decrease counter of slide-by-1 instructions to be issued to achieve generic slide
     if (slide1_cnt_q != 0 && ara_req_valid_q && ara_req_ready_i) begin
@@ -1267,13 +1271,14 @@ endfunction
                   6'b100101: ara_req_d.op = ara_pkg::VSLL;
                   6'b100111: begin // vmv<nr>r.v
                     automatic int unsigned vlmax;
-                    // Execute also if vl == 0
-                    ignore_zero_vl_check = 1'b1;
-                    // The number of elements depends on the EEW we will consider
-                    vlmax = VLENB >> data_eew(eew_q[insn.varith_type.rs2]);
-                    // Rescale the maximum vector length depending on how many
-                    // registers we should copy (VLMAX = simm[2:0] * VLEN / SEW).
-                    unique case (insn.varith_type.rs1[17:15])
+                    illegal_insn = !insn.varith_type.vm;
+                    // A restarted move measures vstart in SEW elements. A full
+                    // copy can use the source register's existing data width.
+                    if (vstart_q == 0)
+                      ara_req_d.vtype.vsew = data_eew(eew_q[insn.varith_type.rs2]);
+                    vlmax = VLENB >> ara_req_d.vtype.vsew;
+                    whole_move_reg_elems = vlen_cluster_t'(vlmax) << num_clusters_i;
+                    unique case (insn.varith_type.rs1)
                       3'd0 : begin
                         vlmax <<= 0;
                         ara_req_d.emul = LMUL_1;
@@ -1295,18 +1300,21 @@ endfunction
                         illegal_insn = 1'b1;
                       end
                     endcase
-                    // From here on, the only difference with a vmv.v.v is that the vector reg index
-                    // is in rs2. For the rest,, pretend to be a vmv.v.v
-                    ara_req_d.op            = ara_pkg::VMERGE;
+                    ara_req_d.op            = ara_pkg::VMVNR;
                     ara_req_d.use_scalar_op = 1'b0;
-                    ara_req_d.use_vs1       = 1'b1;
+                    ara_req_d.use_vd        = insn.varith_type.rd != insn.varith_type.rs2;
+                    ara_req_d.use_vs1       = ara_req_d.use_vd;
                     ara_req_d.use_vs2       = 1'b0;
                     ara_req_d.vs1           = insn.varith_type.rs2;
-                    ara_req_d.eew_vs1       = data_eew(eew_q[insn.varith_type.rs2]);
-                    // Copy the encoding information to the new register
-                    ara_req_d.vtype.vsew    = data_eew(eew_q[insn.varith_type.rs2]);
-                    ara_req_d.vl            = vlmax; // whole register move
-                    ara_req_d.vl_cluster    = vlmax << num_clusters_i;
+                    ara_req_d.eew_vs1       = ara_req_d.vtype.vsew;
+                    ara_req_d.vl            = vlen_t'(vlmax);
+                    ara_req_d.vl_cluster    = vlen_cluster_t'(vlmax) << num_clusters_i;
+                    ara_req_d.vstart        = cluster_local_vl(
+                      vstart_q < ara_req_d.vl_cluster ? vlen_cluster_t'(vstart_q) : ara_req_d.vl_cluster,
+                      NrLanes, num_clusters_i, cluster_id_i);
+                    for (int i = 0; i < 8; i++)
+                      whole_move_dest_written[i] = i < (1 << ara_req_d.emul[1:0]) &&
+                        vstart_q < (i+1) * whole_move_reg_elems;
                   end
                   6'b101000: ara_req_d.op = ara_pkg::VSRL;
                   6'b101001: ara_req_d.op = ara_pkg::VSRA;
@@ -1442,7 +1450,9 @@ endfunction
                     case (insn.varith_type.rs1)
                       5'b00000: begin
                         ara_req_d.op      = ara_pkg::VMVXS;
+                        ara_req_d.use_vs1 = 1'b0;
                         ara_req_d.vl      = 1;
+                        illegal_insn      = !insn.varith_type.vm;
                       end
                       5'b10000, 5'b10001: begin
                         // VCPOP, VFIRST
@@ -1490,7 +1500,7 @@ endfunction
                     ara_req_d.use_vd     = 1'b0;
                     ara_req_d.vstart     = '0;
                     skip_lmul_checks     = 1'b1;
-                    ignore_zero_vl_check = 1'b0;
+                    ignore_zero_vl_check = ara_req_d.op == VMVXS;
 
                     // Sign extend operands
                     unique case (vtype_q.vsew)
@@ -1612,14 +1622,6 @@ endfunction
                             vs2 != 0) ||
                           (!ara_req_d.vm && vd == int'(VMASK));
 
-                        // Wait for older writes and then for the whole MASKU writeback.
-                        // The regular scoreboard only records a group's base register.
-                        ara_req_valid_d = !illegal_insn && !masku_vector_issued_q &&
-                          ara_idle_i && !ara_req_valid_o && ara_req_d.vstart < ara_req_d.vl;
-                        acc_resp_o.req_ready = illegal_insn || vstart_q >= vl_cluster_q ||
-                          (ara_idle_i && !ara_req_valid_o &&
-                            (masku_vector_issued_q || ara_req_d.vstart >= ara_req_d.vl));
-                        acc_resp_o.resp_valid = acc_resp_o.req_ready;
                       end
 
                     endcase
@@ -2028,11 +2030,9 @@ endfunction
                     // vmv.s.x
                     ara_req_d.op      = ara_pkg::VMVSX;
                     ara_req_d.use_vs2 = 1'b0;
-                    ara_req_d.vl      = |vl_q ? 1 : '0;
-                    // This instruction ignores LMUL checks
+                    ara_req_d.emul    = LMUL_1;
                     skip_lmul_checks  = 1'b1;
-                    // Use scalar operand only for cluster 0
-                    ara_req_d.use_scalar_op = (cluster_id_i == 0) ? 1'b1 : 1'b0;
+                    illegal_insn      = !insn.varith_type.vm || insn.varith_type.rs2 != '0;
                   end
                   // Divide instructions
                   6'b100000: ara_req_d.op = ara_pkg::VDIVU;
@@ -2287,10 +2287,12 @@ endfunction
 
                       ara_req_d.op         = ara_pkg::VFMVFS;
                       ara_req_d.use_vd     = 1'b0;
+                      ara_req_d.use_vs1    = 1'b0;
                       ara_req_d.vl         = 1;
                       ara_req_d.vstart     = '0;
                       skip_lmul_checks     = 1'b1;
                       ignore_zero_vl_check = 1'b1;
+                      illegal_insn         = !insn.varith_type.vm || insn.varith_type.rs1 != '0;
 
                       // Zero-extend operands
                       unique case (vtype_q.vsew)
@@ -2699,14 +2701,12 @@ endfunction
                     ara_req_d.scale_vl = 1'b1;
                     end
                     6'b010000: begin // VRFUNARY0
-                      // vmv.s.f
+                      // vfmv.s.f
                       ara_req_d.op      = ara_pkg::VFMVSF;
                       ara_req_d.use_vs2 = 1'b0;
-                      ara_req_d.vl      = |vl_q ? 1 : '0;
-                      // This instruction ignores LMUL checks
+                      ara_req_d.emul    = LMUL_1;
                       skip_lmul_checks  = 1'b1;
-                      // Use scalar operand only for cluster 0
-                      ara_req_d.use_scalar_op = (cluster_id_i == 0) ? 1'b1 : 1'b0;
+                      illegal_insn      = !insn.varith_type.vm || insn.varith_type.rs2 != '0;
                     end
                     6'b010111: begin
                       ara_req_d.op      = ara_pkg::VMERGE;
@@ -3511,6 +3511,29 @@ endfunction
         endcase
       end
 
+      if (is_decoding && ara_req_d.op inside {VIOTA, VID, VMVNR}) begin
+        // The scoreboard tracks a group's base register. Wait for older
+        // accesses before the move and for every destination write after it.
+        ara_req_valid_d = !illegal_insn && !vector_move_issued_q && ara_req_d.use_vd &&
+          ara_idle_i && !ara_req_valid_o && ara_req_d.vstart < ara_req_d.vl;
+        acc_resp_o.req_ready = illegal_insn || !ara_req_d.use_vd || vstart_q >= ara_req_d.vl_cluster ||
+          (ara_idle_i && !ara_req_valid_o && (vector_move_issued_q || ara_req_d.vstart >= ara_req_d.vl));
+        acc_resp_o.resp_valid = acc_resp_o.req_ready;
+      end
+
+      if (is_decoding && ara_req_d.op inside {VMVSX, VFMVSF}) begin
+        // Element zero lives in lane zero of cluster zero; it is prestart if vstart is nonzero.
+        ara_req_valid_d = !illegal_insn && cluster_id_i == 0 && vl_cluster_q != 0 && vstart_q == 0;
+        ara_req_d.vl = vlen_t'(ara_req_valid_d);
+        ara_req_d.vstart = '0;
+      end
+
+      if (is_decoding && ara_req_d.op inside {VMVXS, VFMVFS} && illegal_insn) begin
+        acc_resp_o.req_ready = 1'b1;
+        acc_resp_o.resp_valid = 1'b1;
+        ara_req_valid_d = 1'b0;
+      end
+
       if (is_decoding && !illegal_insn && !ara_req_d.use_scalar_op &&
           ara_req_d.op inside {VSLIDEUP, VSLIDEDOWN}) begin
         ara_req_d.scalar_op = '0;
@@ -3561,7 +3584,8 @@ endfunction
 
       // Check if we need to reshuffle our vector registers involved in the operation
       // This operation is costly when occurs, so avoid it if possible
-      if (ara_req_valid_d && !(ara_req_d.op inside {VIOTA, VID}) && !acc_resp_o.error) begin
+      if (ara_req_valid_d && !(ara_req_d.op inside {VIOTA, VID, VMVNR, VMVSX, VFMVSF}) &&
+          !acc_resp_o.error) begin
         automatic rvv_instruction_t insn = rvv_instruction_t'(acc_req_i.insn.instr);
         // Keep the packed layout tag in reshuffle metadata, and use its byte width for arithmetic.
         automatic vew_e vd_eew = ((ara_req_d.op inside
@@ -3624,13 +3648,14 @@ endfunction
 
       // For masking instructions - VCPOP, VFIRST, etc. we need the register operand as well as 
       // the mask register to be in EW8_MASK layout
-      if (is_decoding && vl_cluster_q != 0 && !ara_req_d.is_mask_instr &&
+      if (is_decoding && (vl_cluster_q != 0 || ara_req_d.op inside {VMVNR, VMVXS, VFMVFS}) &&
+          !ara_req_d.is_mask_instr &&
           !acc_resp_o.error && !illegal_insn) begin
         automatic logic need_layout = 1'b0;
         automatic logic [4:0] layout_reg = '0;
         automatic vew_e layout_eew = EW8;
         if (ara_req_d.op inside {VIOTA, VID}) begin
-          if (vstart_q < vl_cluster_q && !masku_vector_issued_q && ara_idle_i && !ara_req_valid_o) begin
+          if (vstart_q < vl_cluster_q && !vector_move_issued_q && ara_idle_i && !ara_req_valid_o) begin
             if (!ara_req_d.vm && eew_valid_q[VMASK] && eew_q[VMASK] != EW8_MASK) begin
               need_layout = 1'b1;
               layout_reg = VMASK;
@@ -3652,6 +3677,32 @@ endfunction
                 end
               end
             end
+          end
+        end else if (ara_req_d.op == VMVNR) begin
+          if (ara_req_d.use_vd && vstart_q < ara_req_d.vl_cluster &&
+              !vector_move_issued_q && ara_idle_i && !ara_req_valid_o) begin
+            layout_eew = ara_req_d.vtype.vsew;
+            for (int i = 0; i < 8; i++) begin
+              automatic logic [4:0] src_reg = ara_req_d.vs1 + 5'(i);
+              automatic logic [4:0] dst_reg = ara_req_d.vd + 5'(i);
+              if (!need_layout && whole_move_dest_written[i]) begin
+                if (eew_valid_q[src_reg] && eew_q[src_reg] != layout_eew) begin
+                  need_layout = 1'b1;
+                  layout_reg = src_reg;
+                end else if (vstart_q > i * whole_move_reg_elems &&
+                    eew_valid_q[dst_reg] && eew_q[dst_reg] != layout_eew) begin
+                  need_layout = 1'b1;
+                  layout_reg = dst_reg;
+                end
+              end
+            end
+          end
+        end else if (ara_req_d.op inside {VMVSX, VFMVSF}) begin
+          // Keep the other elements of the single destination register when its layout changes.
+          if (vstart_q == 0 && eew_valid_q[ara_req_d.vd] && eew_q[ara_req_d.vd] != ara_req_d.vtype.vsew) begin
+            need_layout = 1'b1;
+            layout_reg = ara_req_d.vd;
+            layout_eew = ara_req_d.vtype.vsew;
           end
         end else if (ara_req_d.op inside {[VCPOP:VFIRST]}) begin
           layout_eew = EW8_MASK;
@@ -3715,23 +3766,29 @@ endfunction
       ara_req_valid_d  = 1'b0;
     end
 
-    if (is_decoding && ara_req_d.op inside {VIOTA, VID} && acc_resp_o.req_ready) begin
-      masku_vector_issued_d = 1'b0;
-      if (!illegal_insn || ara_req_d.op == VIOTA) vstart_d = '0;
+    if (is_decoding && acc_resp_o.req_ready) begin
+      if (ara_req_d.op inside {VIOTA, VID, VMVNR}) vector_move_issued_d = 1'b0;
+      if ((ara_req_d.op inside {VIOTA, VID, VMVNR, VMVSX, VFMVSF, VMVXS, VFMVFS}) &&
+          (!illegal_insn || ara_req_d.op == VIOTA)) vstart_d = '0;
     end
 
     // Only an instruction being issued may change its destination's stored width and layout.
     // A conversion updates its register metadata only after the reload completes.
     if (!(state_q inside {RESHUFFLE_LD, RESHUFFLE_ST, RESHUFFLE_WAIT})) begin
-      if (is_decoding && ara_req_d.op inside {VIOTA, VID} && !illegal_insn && !masku_vector_issued_q &&
-          vstart_q < vl_cluster_q && ara_req_ready_i && (ara_req_valid_d || acc_resp_o.req_ready)) begin
-        masku_vector_issued_d = ara_req_valid_d;
+      if (is_decoding && ara_req_d.op inside {VIOTA, VID, VMVNR} && ara_req_d.use_vd &&
+          !illegal_insn && !vector_move_issued_q && vstart_q < ara_req_d.vl_cluster &&
+          ara_req_ready_i && (ara_req_valid_d || acc_resp_o.req_ready)) begin
+        vector_move_issued_d = ara_req_valid_d;
         for (int i = 0; i < 8; i++) begin
-          if (masku_dest_written[i]) begin
+          if (ara_req_d.op == VMVNR ? whole_move_dest_written[i] : masku_dest_written[i]) begin
             eew_d[ara_req_d.vd + 5'(i)] = ara_req_d.vtype.vsew;
             eew_valid_d[ara_req_d.vd + 5'(i)] = 1'b1;
           end
         end
+      end else if (is_decoding && ara_req_d.op inside {VMVSX, VFMVSF} && !illegal_insn &&
+          vl_cluster_q != 0 && vstart_q == 0 && acc_resp_o.req_ready) begin
+        eew_d[ara_req_d.vd] = ara_req_d.vtype.vsew;
+        eew_valid_d[ara_req_d.vd] = 1'b1;
       end else if (ara_req_valid_d && ara_req_d.use_vd && ara_req_ready_i) begin
         if (ara_req_d.op inside {[VMFEQ:VMSGTU], [VMSGT:VMSBC], [VMANDNOT:VMXNOR], [VMSBF:VMSIF]}) begin
           // Track packed mask storage without adding separate per-register layout bits.
@@ -3774,7 +3831,7 @@ endfunction
 
     // Any valid non-config instruction is a NOP if vl == 0, with some exceptions,
     // e.g. whole vector memory operations / whole vector register move
-    if (is_decoding && !(ara_req_d.op inside {VIOTA, VID}) &&
+    if (is_decoding && !(ara_req_d.op inside {VIOTA, VID, VMVNR}) &&
       ((vl_q == '0 && !all_participate) || null_vslideup) && !is_config &&
       !ignore_zero_vl_check && !acc_resp_o.error && !(|reshuffle_req_d)) begin
       // If we are acknowledging a memory operation, we must tell Ariane that the memory

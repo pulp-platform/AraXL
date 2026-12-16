@@ -16,13 +16,14 @@ module valu_reduction_case #(parameter int C = 2)(output logic done);
   logic red_completed;
   elen_t write_data;
   logic [9:0] write_addr;
+  logic [ELENB-1:0] write_be;
   valu #(.NrLanes(4), .vaddr_t(logic [9:0])) dut (
     .clk_i(clk), .rst_ni(rst_n), .lane_id_i('0), .cluster_id_i('0),
     .num_clusters_i(num_cluster_t'($clog2(C))), .vxsat_flag_o(), .alu_vxrm_i('0),
     .vfu_operation_i(op), .vfu_operation_valid_i(op_valid), .alu_ready_o(op_ready),
     .alu_vinsn_done_o(retired), .alu_operand_i(operands), .alu_operand_valid_i(valid),
     .alu_operand_ready_o(ready), .alu_result_req_o(write_req), .alu_result_id_o(),
-    .alu_result_addr_o(write_addr), .alu_result_wdata_o(write_data), .alu_result_be_o(),
+    .alu_result_addr_o(write_addr), .alu_result_wdata_o(write_data), .alu_result_be_o(write_be),
     .alu_result_gnt_i(write_gnt), .alu_red_valid_o(red_valid), .alu_red_ready_i(red_ready),
     .sldu_operand_i(64'd17), .sldu_alu_valid_i(return_valid), .sldu_alu_ready_o(return_ready),
     .sldu_red_pending_i(1'b0), .sldu_red_completed_i(red_completed), .mask_operand_o(),
@@ -86,6 +87,58 @@ module valu_reduction_case #(parameter int C = 2)(output logic done);
     red_completed = 0;
     repeat (2) @(negedge clk);
   endtask
+
+  task automatic run_whole_move(vew_e sew);
+    int elements_per_word, prestart, consumed, writes;
+    elen_t data[2];
+    bit accepted;
+    elements_per_word = ELENB >> sew;
+    prestart = elements_per_word - 1;
+    consumed = 0;
+    writes = 0;
+    data = '{64'h0305070b0d111317, 64'h1d1f25292b2f353b};
+    @(negedge clk);
+    op = '0;
+    op.op = VMVNR;
+    op.vfu = VFU_Alu;
+    op.vm = 1;
+    op.use_vs1 = 1;
+    op.use_vd = 1;
+    op.vd = 16;
+    // The lane sequencer has already removed the fully skipped source word.
+    op.vl = vlen_t'(2 * elements_per_word);
+    op.vstart = vlen_t'(elements_per_word + prestart);
+    op.vtype.vsew = sew;
+    op_valid = 1;
+    do @(posedge clk); while (!op_ready);
+    @(negedge clk);
+    op_valid = 0;
+    for (int cycle = 0; cycle < 60; cycle++) begin
+      valid[0] = consumed < 2;
+      operands[0] = consumed < 2 ? data[consumed] : '0;
+      write_gnt = cycle >= 15;
+      @(posedge clk);
+      accepted = valid[0] && ready[0];
+      if (write_req) begin
+        if (writes >= 2 || write_data != data[writes] ||
+            write_addr != 10'(vaddr(16, 4) + 1 + writes) ||
+            write_be != ~be(writes == 0 ? 4'(prestart) : 4'd0, sew))
+          $fatal(1,"Whole move lost data, address or restart mask C=%0d SEW=%0d word=%0d",C,sew,writes);
+        if (write_gnt) writes++;
+      end
+      if (retired[0]) begin
+        if (writes != 2 || consumed != 2) $fatal(1,"Whole move retired early");
+        @(negedge clk);
+        valid = '0;
+        write_gnt = 0;
+        return;
+      end
+      @(negedge clk);
+      if (accepted) consumed++;
+    end
+    $fatal(1,"Whole move failed to retire");
+  endtask
+
   initial begin
     done = 0;
     op = '0;
@@ -105,6 +158,8 @@ module valu_reduction_case #(parameter int C = 2)(output logic done);
       run_reduction(VREDMIN, 1, 8);
     end
     $display("PASS scalar reduction preservation: C=%0d cases=12", C);
+    for (int ew = 0; ew < 4; ew++) run_whole_move(vew_e'(ew));
+    $display("PASS whole-register move restart: C=%0d cases=4", C);
     done = 1;
   end
 endmodule

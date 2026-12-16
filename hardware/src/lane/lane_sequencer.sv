@@ -272,8 +272,15 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
 
       // Vector start calculation
       vfu_operation_d.vstart = pe_req.vstart / NrLanes;
-      // If lane_id_i < vstart % NrLanes, this lane needs to execute one micro-operation less.
-      if (lane_id_i < pe_req.vstart[idx_width(NrLanes)-1:0]) vfu_operation_d.vstart -= 1;
+      if (pe_req.op == VMVNR) begin
+        automatic int word_shift = int'(EW64) - int'(pe_req.vtype.vsew);
+        // Count the prestart elements owned by this lane and skip full source words.
+        if (lane_id_i < pe_req.vstart % NrLanes) vfu_operation_d.vstart += 1;
+        if (vfu_operation_d.vstart >= vfu_operation_d.vl) vfu_operation_d.vl = '0;
+        else vfu_operation_d.vl -= (vfu_operation_d.vstart >> word_shift) << word_shift;
+      end else if (lane_id_i < pe_req.vstart[idx_width(NrLanes)-1:0]) begin
+        vfu_operation_d.vstart -= 1;
+      end
 
       // Mark the vector instruction as running
       vinsn_running_d[pe_req.id] = (vfu_operation_d.vfu != VFU_None) ? 1'b1 : 1'b0;
@@ -319,7 +326,7 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
             target_fu  : ALU_SLDU,
             default    : '0
           };
-          operand_request_push[AluA] = pe_req.use_vs1;
+          operand_request_push[AluA] = pe_req.use_vs1 && (pe_req.op != VMVNR || vfu_operation_d.vl != 0);
 
           operand_request_i[AluB] = '{
             id         : pe_req.id,

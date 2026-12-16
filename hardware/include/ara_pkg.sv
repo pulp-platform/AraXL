@@ -125,8 +125,8 @@ package ara_pkg;
     VSADDU, VSADD, VSSUBU, VSSUB, VAADDU, VAADD, VASUBU, VASUB, VSSRL, VSSRA, VNCLIP, VNCLIPU,
     // Shifts,
     VSLL, VSRL, VSRA, VNSRL, VNSRA,
-    // Merge
-    VMERGE,
+    // Merge and whole-register moves
+    VMERGE, VMVNR,
     // Scalar moves to VRF
     VMVSX, VFMVSF,
     // Integer Reductions

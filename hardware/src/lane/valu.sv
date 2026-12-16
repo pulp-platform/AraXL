@@ -394,6 +394,14 @@ module valu import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::idx_width;
 
   // Remaining elements of the current instruction in the issue phase
   vlen_t issue_cnt_d, issue_cnt_q;
+  vlen_t whole_move_word_offset;
+  logic [3:0] whole_move_prestart;
+  logic [2:0] whole_move_word_shift;
+  assign whole_move_word_shift = int'(EW64) - int'(vinsn_issue_q.vtype.vsew);
+  assign whole_move_word_offset = vinsn_issue_q.op == VMVNR ?
+    vinsn_issue_q.vstart >> whole_move_word_shift : '0;
+  assign whole_move_prestart = (vinsn_issue_q.op == VMVNR && issue_cnt_q == vinsn_issue_q.vl) ?
+    4'(vinsn_issue_q.vstart & ((1 << whole_move_word_shift) - 1)) : '0;
   // Remaining elements of the current instruction in the commit phase
   vlen_t commit_cnt_d, commit_cnt_q;
 
@@ -468,11 +476,14 @@ module valu import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::idx_width;
 
               // Store the result in the result queue
               result_queue_d[result_queue_write_pnt_q].wdata = result_queue_q[result_queue_write_pnt_q].wdata | valu_result;
-              result_queue_d[result_queue_write_pnt_q].addr  = vaddr(vinsn_issue_q.vd, NrLanes) + ((vinsn_issue_q.vl - issue_cnt_q) >> (int'(EW64) - vinsn_issue_q.vtype.vsew));
+              result_queue_d[result_queue_write_pnt_q].addr = vaddr(vinsn_issue_q.vd, NrLanes) +
+                whole_move_word_offset + ((vinsn_issue_q.vl - issue_cnt_q) >> (int'(EW64) - vinsn_issue_q.vtype.vsew));
               result_queue_d[result_queue_write_pnt_q].id    = vinsn_issue_q.id;
               result_queue_d[result_queue_write_pnt_q].mask  = vinsn_issue_q.vfu == VFU_MaskUnit;
               if (!narrowing(vinsn_issue_q.op) || !narrowing_select_q)
-                result_queue_d[result_queue_write_pnt_q].be = be(element_cnt, vinsn_issue_q.vtype.vsew) & (vinsn_issue_q.vm || vinsn_issue_q.op inside {VMERGE, VADC, VSBC} ? {StrbWidth{1'b1}} : mask_i);
+                result_queue_d[result_queue_write_pnt_q].be = be(element_cnt, vinsn_issue_q.vtype.vsew) &
+                  ~be(whole_move_prestart, vinsn_issue_q.vtype.vsew) &
+                  (vinsn_issue_q.vm || vinsn_issue_q.op inside {VMERGE, VADC, VSBC} ? {StrbWidth{1'b1}} : mask_i);
 
               // Is this a narrowing instruction?
               if (narrowing(vinsn_issue_q.op)) begin

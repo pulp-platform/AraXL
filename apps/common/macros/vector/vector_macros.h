@@ -119,6 +119,23 @@ int test_case;
   }                                                                     \
   printf("PASSED.\n");
 
+// Compare full register values, including integer sign extension and FP NaN boxing.
+#define TEST_CHECK_SCALAR(CASE, ACTUAL, EXPECTED)                                  \
+  do {                                                                             \
+    const int scalar_check_case = (CASE);                                          \
+    const uint64_t scalar_check_actual = (ACTUAL);                                 \
+    const uint64_t scalar_check_expected = (EXPECTED);                             \
+    printf("Checking the results of the test case %d:\n", scalar_check_case);      \
+    if (scalar_check_actual != scalar_check_expected) {                            \
+      printf("Index %d FAILED. Got 0x%lx, expected 0x%lx.\n", scalar_check_case,   \
+             (unsigned long)scalar_check_actual,                                   \
+             (unsigned long)scalar_check_expected);                                \
+      num_failed++;                                                                \
+    } else {                                                                       \
+      printf("PASSED.\n");                                                         \
+    }                                                                              \
+  } while (0)
+
 // Check the results against a vector of golden values
 #define VCMP(T,str,casenum,vexp,act...)                                               \
   T vact[] = {act};                                                                   \
@@ -160,12 +177,18 @@ int test_case;
   }                                                                                   \
   printf("PASSED.\n");
 
-// Macros to set vector length, type and multiplier
-// Don't use this to set VL == 0 since the compiler puts rs1 == x0
-#define VSET(VLEN,VTYPE,LMUL)                                                          \
-  do {                                                                                 \
-  asm volatile ("vsetvli t0, %[A]," #VTYPE "," #LMUL ", ta, ma \n" :: [A] "r" (VLEN)); \
-  } while(0)
+// Set the vector configuration and return the actual VL. Use VSET_ZERO for a
+// literal zero AVL. Pass both policy operands to override the ta, ma defaults.
+#define VSET(AVL, VTYPE, LMUL, ...) \
+  VSET_WITH_POLICY(AVL, VTYPE, LMUL, ##__VA_ARGS__, ta, ma)
+
+#define VSET_WITH_POLICY(AVL, VTYPE, LMUL, TAIL, MASK, ...) \
+  ({ \
+    uintptr_t vset_vl; \
+    asm volatile ("vsetvli %0, %1, " #VTYPE ", " #LMUL ", " #TAIL ", " #MASK \
+                  : "=r" (vset_vl) : "r" (AVL) : "memory"); \
+    vset_vl; \
+  })
 
 // Macros to set vector length equal to zero
 #define VSET_ZERO(VTYPE,LMUL)                                                              \
