@@ -14,7 +14,8 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
     parameter  type          vaddr_t = logic, // Type used to address vector register file elements
     // Dependant parameters. DO NOT CHANGE!
     localparam int  unsigned DataWidth = $bits(elen_t), // Width of the lane datapath
-    localparam int  unsigned StrbWidth = DataWidth/8,
+    localparam int  unsigned BitsPerByte = 8,
+    localparam int  unsigned StrbWidth = DataWidth/BitsPerByte,
     localparam type          strb_t    = logic [StrbWidth-1:0] // Byte-strobe type
   ) (
     input  logic                                       clk_i,
@@ -328,9 +329,7 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
 
   elen_t [NrLanes-1:0]                   alu_result;
   logic  [NrLanes*ELEN-1:0]              bit_enable;
-  logic  [NrLanes*ELEN-1:0]              bit_enable_shuffle;
   logic  [NrLanes*ELEN-1:0]              bit_enable_mask;
-  rvv_pkg::vew_e                         bit_enable_shuffle_eew;
   logic  [NrLanes*ELEN-1:0]              vcpop_operand;
   logic  [NrLanes*ELEN-1:0]              vl_mask;
   logic  [$clog2(VcpopParallelism):0]    popcount;
@@ -404,11 +403,32 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
 
   logic [NrLanes-1:0] masku_operand_valid;
 
+  localparam int unsigned BitInByteMask = BitsPerByte - 1;
+  localparam int unsigned LaneByteMask = StrbWidth - 1;
+  localparam int unsigned CompareBeatElements = NrLanes * StrbWidth;
+  localparam int unsigned CompareBeatElementMask = CompareBeatElements - 1;
+  typedef struct packed {
+    logic enabled;
+    logic value;
+  } compare_result_t;
+  typedef compare_result_t [CompareBeatElements-1:0] compare_beat_t;
+
+  // Gather the predicate and result in element order. Repeat shorter beats so
+  // every destination group can select its inputs at fixed positions.
+  function automatic compare_beat_t gather_compare_results(logic [NrLanes*DataWidth-1:0] lane_results, vew_e sew);
+    // Each supported SEW produces a power-of-two number of elements per beat.
+    int unsigned source_element_mask = CompareBeatElementMask >> int'(sew);
+    for (int element = 0; element < CompareBeatElements; element++) begin
+      int unsigned source_element = element & source_element_mask;
+      int unsigned source_byte = int'(shuffle_index(vlen_t'(source_element << int'(sew)),
+          NrLanes, sew));
+      gather_compare_results[element] = lane_results[BitsPerByte*source_byte +: 2];
+    end
+  endfunction
 
   always_comb begin: p_mask_alu
     alu_result          = '0;
     bit_enable          = '0;
-    bit_enable_shuffle  = '0;
     bit_enable_mask     = '0;
     alu_operand_b_seq   = '0;
     vcpop_operand       = '0;
@@ -417,11 +437,6 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
     in_ready_threshold_d   = in_ready_threshold_q;
     in_ready_cnt_clr    = '0;
 
-    // Comparisons work on vtype.vsew from VALU or VMFPU
-    bit_enable_shuffle_eew = vinsn_issue.op inside {[VMFEQ:VMSGTU], [VMSGT:VMSBC]}
-                           ? vinsn_issue.vtype.vsew
-                           : vinsn_issue.eew_vd_op;
-
     if (vinsn_issue_valid) begin
       // Calculate bit enable
       // The result can be taken either from the result of an operation (mask_operand_a_i), or
@@ -429,57 +444,33 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
       // do not work here, since this has to be done at a bit granularity. Therefore, the Mask Unit
       // received both operands, and does a masking depending on the value of the vl.
       
-      `ifndef USE_EEW1
-        if (vinsn_issue.vl >= ELEN*NrLanes)
-          bit_enable = '1;
-        else begin
-          if (pe_req_i.op inside{[VCPOP:VFIRST]}) begin
-            bit_enable[vinsn_issue.vl_org] = 1'b1;
-            bit_enable                 = bit_enable - 1;
-          end else begin
-            bit_enable[vinsn_issue.vl] = 1'b1;
-            bit_enable                 = bit_enable - 1;
-          end
+      if (vinsn_issue.vl >= ELEN*NrLanes)
+        bit_enable = '1;
+      else begin
+        if (pe_req_i.op inside{[VCPOP:VFIRST]}) begin
+          bit_enable[vinsn_issue.vl_org] = 1'b1;
+          bit_enable                 = bit_enable - 1;
+        end else begin
+          bit_enable[vinsn_issue.vl] = 1'b1;
+          bit_enable                 = bit_enable - 1;
         end
+      end
 
-        // Shuffle the bit enable signal
-        for (int b = 0; b < NrLanes*StrbWidth; b++) begin
-          automatic int vrf_byte              = shuffle_index(b, NrLanes, EW8);
-          bit_enable_shuffle[8*vrf_byte +: 8] = bit_enable[8*b +: 8];
+      // Shuffle the bit enable signal
+      for (int b = 0; b < NrLanes*StrbWidth; b++) begin
+        automatic int vrf_byte              = shuffle_index(b, NrLanes, EW8);
 
-          // Take the mask into account
-          if (!vinsn_issue.vm) begin
-            automatic int mask_byte          = shuffle_index(b, NrLanes, vinsn_issue.eew_vmask);
-            automatic int mask_byte_lane     = mask_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-            automatic int mask_byte_offset   = mask_byte[idx_width(StrbWidth)-1:0];
-            bit_enable_mask[8*vrf_byte +: 8] = bit_enable_shuffle[8*vrf_byte +: 8] &
-              masku_operand_m_i[mask_byte_lane][8*mask_byte_offset +: 8];
-          end else begin
-            bit_enable_mask[8*vrf_byte +: 8] = bit_enable_shuffle[8*vrf_byte +: 8];
-          end
+        // Take the mask into account
+        if (!vinsn_issue.vm) begin
+          automatic int mask_byte          = shuffle_index(b, NrLanes, vinsn_issue.eew_vmask);
+          automatic int mask_byte_lane     = mask_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
+          automatic int mask_byte_offset   = mask_byte[idx_width(StrbWidth)-1:0];
+          bit_enable_mask[8*vrf_byte +: 8] = bit_enable[8*b +: 8] &
+            masku_operand_m_i[mask_byte_lane][8*mask_byte_offset +: 8];
+        end else begin
+          bit_enable_mask[8*vrf_byte +: 8] = bit_enable[8*b +: 8];
         end
-      `else
-        if (vinsn_issue.vl >= ELEN*NrLanes)
-          bit_enable = '1;
-        else begin
-          // Generate enable mask corresponding to EW=1 format
-          for (int lane=0; lane < NrLanes; lane++) begin
-            automatic int nelements = vinsn_issue.vl >> $clog2(NrLanes);
-            automatic logic[DataWidth-1:0] bit_enable_lane = '0; 
-            if (lane < vinsn_issue.vl[$clog2(NrLanes)-1:0]) begin
-              nelements += 1;
-            end
-            bit_enable_lane[nelements] = 1'b1;
-            bit_enable_lane = bit_enable_lane - 1;
-            if (!vinsn_issue.vm) begin
-              bit_enable_lane = bit_enable_lane & masku_operand_m_i[lane];
-            end
-            bit_enable[lane*DataWidth +: DataWidth] = bit_enable_lane;
-          end
-        end
-        bit_enable_mask = bit_enable;
-        bit_enable_shuffle = bit_enable;
-      `endif
+      end
 
       alu_operand_a = masku_operand_a_i;
       alu_operand_b = masku_operand_b_i;
@@ -547,141 +538,39 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
             end
           end
         end
-        [VMFEQ:VMSGTU], [VMSGT:VMSBC] : begin
-          automatic logic [ELEN*NrLanes-1:0] alu_result_flat = '0;
+        [VMFEQ:VMSGTU], [VMSGT:VMSBC]: begin
+          automatic compare_beat_t compare_results;
+          automatic logic supported_width = vinsn_issue.vtype.vsew inside {[EW8:EW64]};
+          automatic int unsigned first_group = int'(vrf_pnt_q) / NrLanes;
+          automatic int unsigned group_mask = ~(LaneByteMask >> int'(vinsn_issue.vtype.vsew));
 
+          // Gather results from comparison operation based on element width
           unique case (vinsn_issue.vtype.vsew)
-            EW8: for (int b = 0; b < 8*NrLanes; b++) begin
-                `ifndef USE_EEW1
-                  // Shuffle the source byte, then find the lane and the offset of this byte in the
-                  // full operand word.
-                  automatic int src_byte        = shuffle_index(1*b, NrLanes, EW8);
-                  automatic int src_byte_lane   = src_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-                  automatic int src_byte_offset = src_byte[idx_width(StrbWidth)-1:0];
-
-                  // Find the destination byte
-                  automatic int dest_bit_seq  = b + vrf_pnt_q;
-                  automatic int dest_byte_seq = dest_bit_seq / StrbWidth;
-                  automatic int dest_byte     = shuffle_index(dest_byte_seq, NrLanes, EW8);
-                  automatic int dest_byte_lane   = dest_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-                  automatic int dest_byte_offset = dest_byte[idx_width(StrbWidth)-1:0];
-
-                  alu_result_flat[StrbWidth*dest_byte + dest_bit_seq[idx_width(StrbWidth)-1:0]] =
-                  (!vinsn_issue.vm && !masku_operand_a_i[src_byte_lane][8*src_byte_offset+1]) ?
-                  masku_operand_b_i[dest_byte_lane][8*dest_byte_offset + dest_bit_seq[idx_width(StrbWidth)-1:0]] :
-                  masku_operand_a_i[src_byte_lane][8*src_byte_offset];
-                `else
-                  automatic int src_byte        = shuffle_index(1*b, NrLanes, EW8);
-                  automatic int src_byte_lane   = src_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-                  automatic int src_byte_offset = src_byte[idx_width(StrbWidth)-1:0];
-                  automatic int dst_bit_seq_lane = src_byte_offset[idx_width(StrbWidth)-1:0]  + (vrf_pnt_q >> $clog2(NrLanes));
-                  
-                  alu_result_flat[src_byte_lane*DataWidth + dst_bit_seq_lane] = 
-                    (!vinsn_issue.vm && !masku_operand_a_i[src_byte_lane][8*src_byte_offset+1]) ?
-                    masku_operand_b_i[src_byte_lane][8*src_byte_offset] :
-                    masku_operand_a_i[src_byte_lane][8*src_byte_offset];
-                `endif
-              end
-            EW16: for (int b = 0; b < 4*NrLanes; b++) begin
-                `ifndef USE_EEW1
-                  // Shuffle the source byte, then find the lane and the offset of this byte in the
-                  // full operand word.
-                  automatic int src_byte        = shuffle_index(2*b, NrLanes, EW16);
-                  automatic int src_byte_lane   = src_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-                  automatic int src_byte_offset = src_byte[idx_width(StrbWidth)-1:0];
-
-                  // Find the destination byte
-                  automatic int dest_bit_seq  = b + vrf_pnt_q;
-                  automatic int dest_byte_seq = dest_bit_seq / StrbWidth;
-                  automatic int dest_byte     = shuffle_index(dest_byte_seq, NrLanes, EW8);
-                  automatic int dest_byte_lane   = dest_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-                  automatic int dest_byte_offset = dest_byte[idx_width(StrbWidth)-1:0];
-
-                  alu_result_flat[StrbWidth*dest_byte + dest_bit_seq[idx_width(StrbWidth)-1:0]] =
-                  (!vinsn_issue.vm && !masku_operand_a_i[src_byte_lane][8*src_byte_offset+1]) ?
-                  masku_operand_b_i[dest_byte_lane][8*dest_byte_offset + dest_bit_seq[idx_width(StrbWidth)-1:0]] :
-                  masku_operand_a_i[src_byte_lane][8*src_byte_offset];
-                `else
-                  automatic int src_byte        = shuffle_index(2*b, NrLanes, EW16);
-                  automatic int src_byte_lane   = src_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-                  automatic int src_byte_offset = src_byte[idx_width(StrbWidth)-1:0];
-                  automatic int dst_bit_seq_lane = src_byte_offset[idx_width(StrbWidth)-1:idx_width(StrbWidth)-2]  + (vrf_pnt_q >> $clog2(NrLanes));
-                  
-                  alu_result_flat[src_byte_lane*DataWidth + dst_bit_seq_lane] = 
-                    (!vinsn_issue.vm && !masku_operand_a_i[src_byte_lane][8*src_byte_offset+1]) ?
-                    masku_operand_b_i[src_byte_lane][8*src_byte_offset] :
-                    masku_operand_a_i[src_byte_lane][8*src_byte_offset];
-                `endif
-              end
-            EW32: for (int b = 0; b < 2*NrLanes; b++) begin
-                `ifndef USE_EEW1
-                  // Shuffle the source byte, then find the lane and the offset of this byte in the
-                  // full operand word.
-                  automatic int src_byte        = shuffle_index(4*b, NrLanes, EW32);
-                  automatic int src_byte_lane   = src_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-                  automatic int src_byte_offset = src_byte[idx_width(StrbWidth)-1:0];
-
-                  // Find the destination byte
-                  automatic int dest_bit_seq  = b + vrf_pnt_q;
-                  automatic int dest_byte_seq = dest_bit_seq / StrbWidth;
-                  automatic int dest_byte     = shuffle_index(dest_byte_seq, NrLanes, EW8);
-                  automatic int dest_byte_lane   = dest_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-                  automatic int dest_byte_offset = dest_byte[idx_width(StrbWidth)-1:0];
-
-                  alu_result_flat[StrbWidth*dest_byte + dest_bit_seq[idx_width(StrbWidth)-1:0]] =
-                  (!vinsn_issue.vm && !masku_operand_a_i[src_byte_lane][8*src_byte_offset+1]) ?
-                  masku_operand_b_i[dest_byte_lane][8*dest_byte_offset + dest_bit_seq[idx_width(StrbWidth)-1:0]] :
-                  masku_operand_a_i[src_byte_lane][8*src_byte_offset];
-                `else
-                  automatic int src_byte        = shuffle_index(4*b, NrLanes, EW32);
-                  automatic int src_byte_lane   = src_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-                  automatic int src_byte_offset = src_byte[idx_width(StrbWidth)-1:0];
-                  automatic int dst_bit_seq_lane = src_byte_offset[idx_width(StrbWidth)-1] + (vrf_pnt_q >> $clog2(NrLanes));
-                  
-                  alu_result_flat[src_byte_lane*DataWidth + dst_bit_seq_lane] = 
-                    (!vinsn_issue.vm && !masku_operand_a_i[src_byte_lane][8*src_byte_offset+1]) ?
-                    masku_operand_b_i[src_byte_lane][8*src_byte_offset] :
-                    masku_operand_a_i[src_byte_lane][8*src_byte_offset];
-                `endif
-              end
-            EW64: for (int b = 0; b < 1*NrLanes; b++) begin
-              `ifndef USE_EEW1
-                // Shuffle the source byte, then find the lane and the offset of this byte in the
-                // full operand word.
-                automatic int src_byte        = shuffle_index(8*b, NrLanes, EW64);
-                automatic int src_byte_lane   = src_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-                automatic int src_byte_offset = src_byte[idx_width(StrbWidth)-1:0];
-
-                // Find the destination byte
-                automatic int dest_bit_seq  = b + vrf_pnt_q;
-                automatic int dest_byte_seq = dest_bit_seq / StrbWidth;
-                automatic int dest_byte     = shuffle_index(dest_byte_seq, NrLanes, EW8);
-                automatic int dest_byte_lane   = dest_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-                automatic int dest_byte_offset = dest_byte[idx_width(StrbWidth)-1:0];
-
-                alu_result_flat[StrbWidth*dest_byte + dest_bit_seq[idx_width(StrbWidth)-1:0]] =
-                  (!vinsn_issue.vm && !masku_operand_a_i[src_byte_lane][8*src_byte_offset+1]) ?
-                  masku_operand_b_i[dest_byte_lane][8*dest_byte_offset + dest_bit_seq[idx_width(StrbWidth)-1:0]] :
-                  masku_operand_a_i[src_byte_lane][8*src_byte_offset];
-              `else
-                automatic int src_byte        = shuffle_index(8*b, NrLanes, EW64);
-                automatic int src_byte_lane   = src_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
-                automatic int src_byte_offset = src_byte[idx_width(StrbWidth)-1:0];
-                automatic int dst_bit_seq_lane = vrf_pnt_q >> $clog2(NrLanes);
-                
-                alu_result_flat[src_byte_lane*DataWidth + dst_bit_seq_lane] = 
-                  (!vinsn_issue.vm && !masku_operand_a_i[src_byte_lane][8*src_byte_offset+1]) ?
-                  masku_operand_b_i[src_byte_lane][8*src_byte_offset] :
-                  masku_operand_a_i[src_byte_lane][8*src_byte_offset];
-              `endif
-              end
-            default:;
+            EW8:  compare_results = gather_compare_results(masku_operand_a_i, EW8);
+            EW16: compare_results = gather_compare_results(masku_operand_a_i, EW16);
+            EW32: compare_results = gather_compare_results(masku_operand_a_i, EW32);
+            EW64: compare_results = gather_compare_results(masku_operand_a_i, EW64);
+            default: compare_results = '0;
           endcase
 
-          // Final assignment
-          alu_result = (alu_result_flat & bit_enable_shuffle) |
-            (masku_operand_b_i & ~bit_enable_shuffle);
-            
+          // Store into the destination in the special mask format
+          for (int group = 0; group < DataWidth; group++) begin
+            automatic logic selected = supported_width && (group & group_mask) == first_group;
+            for (int lane = 0; lane < NrLanes; lane++) begin
+              automatic int element = group * NrLanes + lane;
+              automatic int dest_byte = int'(shuffle_index(vlen_t'(element / BitsPerByte), NrLanes, EW8));
+              automatic int dest_lane = dest_byte / StrbWidth;
+              automatic int dest_bit = BitsPerByte * (dest_byte & LaneByteMask) + (element & BitInByteMask);
+              automatic compare_result_t compare = compare_results[element & CompareBeatElementMask];
+              automatic logic old_bit = masku_operand_b_i[dest_lane][dest_bit];
+
+              if (!bit_enable[element])
+                alu_result[dest_lane][dest_bit] = old_bit;
+              else if (selected)
+                alu_result[dest_lane][dest_bit] = (vinsn_issue.vm || compare.enabled) ?
+                    compare.value : old_bit;
+            end
+          end
         end
         // Put source and mask bytes in the same order before counting their bits.
         [VCPOP:VFIRST]: begin
@@ -876,8 +765,6 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
       if (!vinsn_issue.vm && !mask_queue_full && &masku_operand_m_valid_i) begin
         // Copy data from the mask operands into the mask queue
         for (int vrf_seq_byte = 0; vrf_seq_byte < NrLanes*StrbWidth; vrf_seq_byte++) begin
-          
-        `ifndef USE_EEW1
           // Map vrf_seq_byte to the corresponding byte in the VRF word.
           automatic int vrf_byte = shuffle_index(vrf_seq_byte, NrLanes, vinsn_issue.vtype.vsew);
 
@@ -908,16 +795,6 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
           // Copy the mask operand
           mask_queue_d[mask_queue_write_pnt_q][vrf_lane][vrf_offset] =
             masku_operand_m_i[mask_lane][mask_offset];
-        `else
-          automatic int vrf_byte   = shuffle_index(vrf_seq_byte, NrLanes, vinsn_issue.vtype.vsew);
-          automatic int vrf_lane   = vrf_byte >> $clog2(StrbWidth);
-          automatic int vrf_offset = vrf_byte[idx_width(StrbWidth)-1:0];
-          automatic int mask_lane  = vrf_lane;
-          automatic int mask_offset = mask_pnt_q >> $clog2(NrLanes);
-          automatic int mask_seq_bit  = (vrf_byte[idx_width(StrbWidth)-1:0] >> int'(vinsn_issue.vtype.vsew)) + mask_offset;
-          mask_queue_d[mask_queue_write_pnt_q][vrf_lane][vrf_offset] = masku_operand_m_i[mask_lane][mask_seq_bit];
-        `endif
-
         end
 
         // Account for the used operands
@@ -1053,13 +930,9 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
           automatic int element_cnt_all_lanes           = (ELENB * NrLanes) >> int'(EW8);
           // How many elements are remaining to be committed? Carry out the calculation with
           // ceil(issue_cnt/8).
-          `ifndef USE_EEW1
-            automatic int remaining_element_cnt_all_lanes = (issue_cnt_q + 7) / 8;
-            remaining_element_cnt_all_lanes               = (remaining_element_cnt_all_lanes +
+          automatic int remaining_element_cnt_all_lanes = (issue_cnt_q + 7) / 8;
+          remaining_element_cnt_all_lanes               = (remaining_element_cnt_all_lanes +
             (1 << int'(EW8)) - 1) >> int'(EW8);
-          `else
-            automatic int remaining_element_cnt_all_lanes = issue_cnt_q;
-          `endif
           
           if (element_cnt_all_lanes > remaining_element_cnt_all_lanes)
             element_cnt_all_lanes = remaining_element_cnt_all_lanes;
