@@ -327,9 +327,12 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
   //  Mask ALU  //
   ////////////////
 
+  localparam int unsigned MaskWordBits = NrLanes * DataWidth;
+  typedef logic [MaskWordBits-1:0] mask_word_t;
+
   elen_t [NrLanes-1:0]                   alu_result;
-  logic  [NrLanes*ELEN-1:0]              bit_enable;
-  logic  [NrLanes*ELEN-1:0]              bit_enable_mask;
+  mask_word_t                            bit_enable;
+  mask_word_t                            bit_enable_mask;
   logic  [NrLanes*ELEN-1:0]              vcpop_operand;
   logic  [NrLanes*ELEN-1:0]              vl_mask;
   logic  [$clog2(VcpopParallelism):0]    popcount;
@@ -438,22 +441,25 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
     in_ready_cnt_clr    = '0;
 
     if (vinsn_issue_valid) begin
+      automatic logic is_prefix = vinsn_issue.op inside {[VMSBF:VMSIF]};
+      // Prefix instructions consume one packed word at a time.
+      automatic vlen_t active_bits = is_prefix ? issue_cnt_q : vinsn_issue.vl;
+      automatic vew_e predicate_eew = is_prefix ? EW8 : vinsn_issue.eew_vmask;
+
       // Calculate bit enable
       // The result can be taken either from the result of an operation (mask_operand_a_i), or
       // from the previous value of the destination register (mask_operand_b_i). Byte strobes
       // do not work here, since this has to be done at a bit granularity. Therefore, the Mask Unit
       // received both operands, and does a masking depending on the value of the vl.
       
-      if (vinsn_issue.vl >= ELEN*NrLanes)
+      if (active_bits >= MaskWordBits)
         bit_enable = '1;
       else begin
-        if (pe_req_i.op inside{[VCPOP:VFIRST]}) begin
+        if (!is_prefix && (pe_req_i.op inside {[VCPOP:VFIRST]}))
           bit_enable[vinsn_issue.vl_org] = 1'b1;
-          bit_enable                 = bit_enable - 1;
-        end else begin
-          bit_enable[vinsn_issue.vl] = 1'b1;
-          bit_enable                 = bit_enable - 1;
-        end
+        else
+          bit_enable[active_bits] = 1'b1;
+        bit_enable = bit_enable - 1'b1;
       end
 
       // Shuffle the bit enable signal
@@ -462,7 +468,7 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
 
         // Take the mask into account
         if (!vinsn_issue.vm) begin
-          automatic int mask_byte          = shuffle_index(b, NrLanes, vinsn_issue.eew_vmask);
+          automatic int mask_byte          = shuffle_index(b, NrLanes, predicate_eew);
           automatic int mask_byte_lane     = mask_byte[idx_width(StrbWidth) +: idx_width(NrLanes)];
           automatic int mask_byte_offset   = mask_byte[idx_width(StrbWidth)-1:0];
           bit_enable_mask[8*vrf_byte +: 8] = bit_enable[8*b +: 8] &
@@ -503,24 +509,40 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
       // Evaluate the instruction
       unique case (vinsn_issue.op) inside
         [VMSBF:VMSIF]: begin
-          // The dispatcher supplies the global first-hit index. Generate the
-          // packed prefix directly, preserving disabled and tail bits from vd.
-          for (int bit_index = 0; bit_index < NrLanes*DataWidth; bit_index++) begin
-            automatic int local_bit = int'(vinsn_issue.vl - issue_cnt_q) + bit_index;
-            automatic int global_bit = ((local_bit / NrLanes) << num_clusters_i) * NrLanes +
-                int'(cluster_id_i) * NrLanes + local_bit % NrLanes;
-            automatic int physical_bit = 8*shuffle_index(bit_index/8, NrLanes, EW8) + bit_index%8;
-            automatic int lane = physical_bit / DataWidth;
-            automatic int offset = physical_bit % DataWidth;
-            alu_result[lane][offset] = masku_operand_b_i[lane][offset];
-            if (local_bit < vinsn_issue.vl &&
-                (vinsn_issue.vm || masku_operand_m_i[lane][offset]))
-              case (vinsn_issue.op)
-                VMSBF: alu_result[lane][offset] = elen_t'(global_bit) < vinsn_issue.scalar_op;
-                VMSOF: alu_result[lane][offset] = elen_t'(global_bit) == vinsn_issue.scalar_op;
-                default: alu_result[lane][offset] = elen_t'(global_bit) <= vinsn_issue.scalar_op;
-              endcase
+          automatic vlen_cluster_t first_active_bit = vlen_cluster_t'(vinsn_issue.scalar_op);
+          automatic logic hit_valid = vinsn_issue.scalar_op < elen_t'(vinsn_issue.vl_cluster);
+          automatic id_cluster_t hit_cluster = id_cluster_t'((first_active_bit & cluster_round_mask) >> $clog2(NrLanes));
+          automatic vlen_t local_cutoff = hit_valid ? cluster_local_vl(first_active_bit, NrLanes, num_clusters_i, cluster_id_i) : vinsn_issue.vl;
+          automatic vlen_t word_base = vinsn_issue.vl - issue_cnt_q;
+          automatic vlen_t word_cutoff = local_cutoff - word_base;
+          automatic mask_word_t before_hit = '0;
+          automatic mask_word_t at_hit = '0;
+          automatic mask_word_t prefix_result;
+          automatic mask_word_t lane_prefix = '0;
+
+          if (local_cutoff >= word_base) begin
+            if (word_cutoff >= MaskWordBits) begin
+              before_hit = '1;
+            end else begin
+              automatic mask_word_t cutoff_bit = '0;
+              cutoff_bit[idx_width(MaskWordBits)'(word_cutoff)] = 1'b1;
+              before_hit = cutoff_bit - 1'b1;
+              if (hit_valid && hit_cluster == cluster_id_i)
+                at_hit = cutoff_bit;
+            end
           end
+
+          case (vinsn_issue.op)
+            VMSBF: prefix_result = before_hit;
+            VMSOF: prefix_result = at_hit;
+            default: prefix_result = before_hit | at_hit;
+          endcase
+
+          for (int b = 0; b < NrLanes*StrbWidth; b++) begin
+            automatic int lane_byte = int'(shuffle_index(vlen_t'(b), NrLanes, EW8));
+            lane_prefix[BitsPerByte*lane_byte +: BitsPerByte] = prefix_result[BitsPerByte*b +: BitsPerByte];
+          end
+          alu_result = (lane_prefix & bit_enable_mask) | (masku_operand_b_i & ~bit_enable_mask);
         end
         [VMANDNOT:VMXNOR]: begin
           automatic int target_cluster = (vinsn_issue.vl_cluster & cluster_round_mask) >> $clog2(NrLanes); // in which cluster the bit needs to be set
