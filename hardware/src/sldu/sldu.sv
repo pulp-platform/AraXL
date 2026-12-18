@@ -387,7 +387,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   logic                                     p2_stride_gen_valid_d;
   logic                                     p2_stride_gen_update_d;
   logic [idx_width(idx_width(8*NrLanes)):0] p2_stride_gen_popc_q;
-  stride_t                                  p2_stride_gen_stride_q;
   logic                                     p2_stride_gen_valid_q;
 
   p2_stride_gen #(
@@ -399,7 +398,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     .valid_i     (p2_stride_gen_valid_d ),
     .update_i    (p2_stride_gen_update_d),
     .popc_o      (p2_stride_gen_popc_q  ),
-    .stride_p2_o (p2_stride_gen_stride_q),
+    .stride_p2_o (                      ),
     .valid_o     (p2_stride_gen_valid_q )
   );
 
@@ -447,25 +446,15 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   elen_t [NrLanes-1:0] sld_op_src;
   elen_t [NrLanes-1:0] sld_op_dst;
 
-  // Input and output eew for reshuffling
-  rvv_pkg::vew_e sld_eew_src;
-  rvv_pkg::vew_e sld_eew_dst;
-
-  // 0: slidedown, 1: slideup
-  logic sld_dir;
-
-  // The SLDU slides by powers of two
-  logic [idx_width(4*NrLanes):0] sld_slamt;
-
   sldu_op_dp #(
-    .NrLanes  (NrLanes    )
+    .NrLanes(NrLanes)
   ) i_sldu_op_dp (
-    .op_i     (sld_op_src ),
-    .slamt_i  (sld_slamt  ),
-    .eew_src_i(sld_eew_src),
-    .eew_dst_i(sld_eew_dst),
-    .dir_i    (sld_dir    ),
-    .op_o     (sld_op_dst )
+    .op_i              (sld_op_src),
+    .sew_i             (vinsn_issue_q.vtype.vsew),
+    .slide_up_i        (vinsn_issue_q.op == VSLIDEUP),
+    .reduction_i       (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu}),
+    .reduction_stride_i(red_stride_cnt_q),
+    .op_o              (sld_op_dst)
   );
 
   //////////////////
@@ -764,15 +753,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     red_stride_cnt_d_wide = {red_stride_cnt_q, red_stride_cnt_q[idx_width(NrLanes)-1]};
 
     // Slide Unit DP
-    sld_op_src  = sldu_operand;
-    sld_eew_src = (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu})
-                ? vinsn_issue_q.vtype.vsew
-                : vinsn_issue_q.eew_vs2;
-    sld_eew_dst = vinsn_issue_q.vtype.vsew;
-    sld_dir     = (vinsn_issue_q.op == VSLIDEUP) || (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu});
-    sld_slamt   = (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu})
-                ? red_stride_cnt_q
-                : stride_t'(eff_stride_d >> vinsn_issue_q.vtype.vsew);
+    sld_op_src = sldu_operand;
 
     // Ring Interconnect states
     sld_dir_ring = (vinsn_issue_q.op == VSLIDEDOWN) ? 1'b0 : 1'b1;
@@ -1374,8 +1355,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         // Reset the buffer-valid if the buffer is read, by default
         if (slide_np2_buf_valid_q && sldu_operand_ready_q[0])
           slide_np2_buf_valid_d = 1'b0;
-        // Setup the current p2 stride
-        sld_slamt = p2_stride_gen_stride_q;
         // Slide the operands as soon as valid
         if (&sldu_operand_valid) begin
           for (int unsigned l = 0; l < NrLanes; l++)
