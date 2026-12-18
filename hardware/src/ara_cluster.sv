@@ -168,9 +168,20 @@ module ara_cluster import ara_pkg::*; import rvv_pkg::*;  #(
   // Synchronization logic between clusters for indexed operations
   logic idx_completed_sync_all;
 
+  // Synchronization logic between clusters for slide operations
   logic [NrClusters-1:0] sldu_completed, sldu_participating;
-  logic [NrClusters-1:0] sldu_completed_d, sldu_completed_q;
-  logic sldu_completed_all;
+  logic [NrClusters-1:0] sldu_completion_mask, sldu_completion_mask_next, sldu_completion_mask_q;
+  logic sldu_release, sldu_completed_sync;
+
+  // Collect one completion from each participating cluster. A release consumes
+  // the collected events, including completions arriving in the same cycle.
+  assign sldu_completion_mask = sldu_completion_mask_q | sldu_completed;
+  assign sldu_release = (|sldu_completion_mask) && !(|(sldu_participating & ~sldu_completion_mask));
+  assign sldu_completion_mask_next = sldu_release ? '0 : sldu_completion_mask;
+
+  `FF(sldu_completion_mask_q, sldu_completion_mask_next, '0, clk_i, rst_ni);
+  `FF(sldu_completed_sync, sldu_release, 1'b0, clk_i, rst_ni);
+
   logic [NrClusters-1:0] slide_phase;
   logic slide_phase_ack;
 
@@ -184,8 +195,6 @@ module ara_cluster import ara_pkg::*; import rvv_pkg::*;  #(
     else if (!(|slide_phase))
       slide_phase_ack <= 1'b0;
   end
-
-  logic sldu_completed_all_q1, sldu_completed_all_q2;
 
   for (genvar cluster=0; cluster < NrClusters; cluster++) begin : p_cluster
       ara_macro #(
@@ -226,11 +235,11 @@ module ara_cluster import ara_pkg::*; import rvv_pkg::*;  #(
 
         // Synchronization for indexed operations and reductions
         .idx_completed_o     (   /* unused */          ),
-        .idx_completed_sync_i(idx_completed_sync_all   ), // TODO: check in BE if it is in critical path
+        .idx_completed_sync_i(idx_completed_sync_all   ),
 
         .sldu_completed_o      (sldu_completed[cluster]    ),
         .sldu_pending_o        (sldu_participating[cluster]),
-        .sldu_completed_sync_i (sldu_completed_all_q2      ),
+        .sldu_completed_sync_i (sldu_completed_sync        ),
         .slide_phase_o         (slide_phase[cluster]       ),
         .slide_phase_ack_i     (slide_phase_ack            ),
 
@@ -300,32 +309,6 @@ module ara_cluster import ara_pkg::*; import rvv_pkg::*;  #(
           .data_o(ar_metadata_shuffle_cut[s+1][cluster])
         );
       end
-  end
-
-  // Synchronization logic: wait for completion from all participating clusters
-  // Accumulate completed and pending clusters over time, clear when all done
-  // 2 pipeline stages on sldu_completed_all to relax timing in the cluster
-  always_comb begin
-    sldu_completed_d = sldu_completed_q | sldu_completed;
-
-    // Only check completion for participating clusters
-    sldu_completed_all = &(sldu_completed_d | ~sldu_participating);
-
-    if (sldu_completed_all) begin
-      sldu_completed_d = '0;
-    end
-  end
-
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      sldu_completed_q    <= '0;
-      sldu_completed_all_q1 <= '0;
-      sldu_completed_all_q2 <= '0;
-    end else begin
-      sldu_completed_q    <= sldu_completed_d;
-      sldu_completed_all_q1 <= sldu_completed_all;
-      sldu_completed_all_q2 <= sldu_completed_all_q1;
-    end
   end
 
   `ifdef ADD_RING_LATENCY

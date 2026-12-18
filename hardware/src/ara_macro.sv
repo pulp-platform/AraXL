@@ -59,7 +59,7 @@ module ara_macro import ara_pkg::*; import rvv_pkg::*; #(
     output logic                 idx_completed_o,
     input  logic                 idx_completed_sync_i,
 
-    // Synchronization of reduction operations
+    // Synchronization of sldu operations
     output logic                 sldu_completed_o,
     output logic                 sldu_pending_o,
     input  logic                 sldu_completed_sync_i,
@@ -131,6 +131,16 @@ module ara_macro import ara_pkg::*; import rvv_pkg::*; #(
 
   cluster_metadata_t aw_metadata;
   cluster_metadata_t ar_metadata;
+
+  logic sldu_completed, sldu_pending, sldu_completed_sync;
+  logic slide_phase, slide_phase_ack;
+
+  // Cut paths to ara cluster for synchronization signals
+  `FF(sldu_completed_o, sldu_completed, 1'b0, clk_i, rst_ni);
+  `FF(sldu_pending_o, sldu_pending, 1'b0, clk_i, rst_ni);
+  `FF(sldu_completed_sync, sldu_completed_sync_i, 1'b0, clk_i, rst_ni);
+  `FF(slide_phase_o, slide_phase, 1'b0, clk_i, rst_ni);
+  `FF(slide_phase_ack, slide_phase_ack_i, 1'b0, clk_i, rst_ni);
 
   spill_register #(
     .T(cluster_metadata_t)
@@ -297,11 +307,11 @@ module ara_macro import ara_pkg::*; import rvv_pkg::*; #(
     .idx_completed_o     (idx_completed_o    ),
     .idx_completed_sync_i(idx_completed_sync_i),
 
-    .sldu_completed_o     (sldu_completed_o     ),
-    .sldu_pending_o       (sldu_pending_o       ),
-    .sldu_completed_sync_i(sldu_completed_sync_i),
-    .slide_phase_o        (slide_phase_o        ),
-    .slide_phase_ack_i    (slide_phase_ack_i    ),
+    .sldu_completed_o     (sldu_completed     ),
+    .sldu_pending_o       (sldu_pending       ),
+    .sldu_completed_sync_i(sldu_completed_sync),
+    .slide_phase_o        (slide_phase        ),
+    .slide_phase_ack_i    (slide_phase_ack    ),
     
     // To Ring Routers
     .ring_data_o         (sldu_o             ), 
