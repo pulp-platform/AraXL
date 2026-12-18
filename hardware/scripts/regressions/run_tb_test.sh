@@ -43,8 +43,8 @@ register_test masku ara hardware/src/masku/masku.sv \
   $'PASS masku: C=%s scalar_cases=1064 prefix_cases=480\nPASS iota MASKU: C=%s cases=32\nPASS vid MASKU: C=%s cases=24' 'MASKU REGRESSION PASS'
 register_test valu ara 'hardware/src/lane/valu.sv hardware/src/lane/simd_alu.sv hardware/src/lane/fixed_p_rounding.sv' \
   $'PASS scalar reduction preservation: C=%s cases=12\nPASS whole-register move restart: C=%s cases=4' 'VALU REGRESSION PASS'
-register_test sldu ara 'hardware/src/sldu/sldu.sv hardware/src/sldu/sldu_direct.sv hardware/src/sldu/p2_stride_gen.sv hardware/src/sldu/sldu_op_dp.sv' \
-  $'PASS prefix broadcasts: C=%s cases=\nPASS iota ring: C=%s carries=\nPASS streaming slides: C=%s cases=2' 'SLDU REGRESSION PASS'
+register_test sldu ara 'hardware/src/sldu/sldu.sv hardware/src/sldu/sldu_direct.sv hardware/src/sldu/sldu_op_dp.sv' \
+  $'PASS prefix broadcasts: C=%s cases=\nPASS iota ring: C=%s carries=\nPASS streaming slides: C=%s cases=2\nPASS legacy slide backpressure: C=%s\nPASS ordered lane forwarding: C=%s' 'SLDU REGRESSION PASS'
 
 case "${1:-}" in
   --list) printf '%s\n' "${tests[@]}"; exit 0 ;;
