@@ -291,23 +291,6 @@ endfunction
   logic rs_load_complete_q;
   `FF(rs_load_complete_q, rs_load_complete_i, 1'b0)
 
-  // NP2 Slide support
-  logic is_stride_np2;
-  // logic [idx_width(idx_width(VLENB << 3)):0] sldu_popc;
-  logic [$clog2(NrLanes)-1:0] sldu_popc;
-
-  // Is the stride power of two?
-  popcount #(
-    // .INPUT_WIDTH (idx_width(VLENB << 3))
-    .INPUT_WIDTH (2)
-  ) i_np2_stride (
-    //.data_i    (ara_req_d.stride[idx_width(VLENB << 3)-1:0]),
-    .data_i      (ara_req_d.stride[$clog2(NrLanes)-1:0]    ),
-    .popcount_o(sldu_popc                                  )
-  );
-
-  assign is_stride_np2 = sldu_popc > 1;
-
   ///////////////
   //  Decoder  //
   ///////////////
@@ -976,7 +959,6 @@ endfunction
                 ara_req_d.vd            = insn.varith_type.rd;
                 ara_req_d.use_vd        = 1'b1;
                 ara_req_d.vm            = insn.varith_type.vm;
-                ara_req_d.is_stride_np2 = is_stride_np2;
                 ara_req_valid_d         = 1'b1;
 
                 // Decode based on the func6 field
@@ -1174,7 +1156,6 @@ endfunction
                 ara_req_d.vd            = insn.varith_type.rd;
                 ara_req_d.use_vd        = 1'b1;
                 ara_req_d.vm            = insn.varith_type.vm;
-                ara_req_d.is_stride_np2 = is_stride_np2;
                 ara_req_valid_d         = 1'b1;
 
                 // Decode based on the func6 field
@@ -1979,7 +1960,6 @@ endfunction
                 ara_req_d.vd            = insn.varith_type.rd;
                 ara_req_d.use_vd        = 1'b1;
                 ara_req_d.vm            = insn.varith_type.vm;
-                ara_req_d.is_stride_np2 = is_stride_np2;
                 ara_req_valid_d         = 1'b1;
 
                 // Decode based on the func6 field
@@ -2640,7 +2620,6 @@ endfunction
                   ara_req_d.vd            = insn.varith_type.rd;
                   ara_req_d.use_vd        = 1'b1;
                   ara_req_d.vm            = insn.varith_type.vm;
-                  ara_req_d.is_stride_np2 = is_stride_np2;
                   ara_req_d.fp_rm         = acc_req_i.frm;
                   ara_req_valid_d         = 1'b1;
 

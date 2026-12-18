@@ -46,7 +46,6 @@ sources:
     - hardware/src/lane/power_gating_generic.sv
     - hardware/src/lane/power_gating_tech.sv
     - hardware/src/masku/masku.sv
-    - hardware/src/sldu/p2_stride_gen.sv
     - hardware/src/sldu/ring_router.sv
     - hardware/src/sldu/sldu_op_dp.sv
     - hardware/src/sldu/sldu_direct.sv

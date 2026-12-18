@@ -298,7 +298,6 @@ package ara_pkg;
     // slides
     elen_t stride;
     vlen_cluster_t slide_offset;
-    logic is_stride_np2;
     
     logic direct_slide;             // Generic slide with a single source stream
     logic is_mask_instr;            // indicates if a reduction instruction is part of a mask instruction
@@ -415,7 +414,6 @@ package ara_pkg;
     // 2nd scalar operand: stride for constant-strided vector load/stores
     elen_t stride;
     vlen_cluster_t slide_offset;
-    logic is_stride_np2;
 
     logic direct_slide;             // Generic slide with a single source stream
     logic is_mask_instr;            // indicates if a reduction instruction is part of a mask instruction

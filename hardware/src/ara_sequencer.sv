@@ -367,7 +367,6 @@ module ara_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::i
               swap_vs2_vd_op: ara_req_i.swap_vs2_vd_op,
               stride        : ara_req_i.stride,
               slide_offset  : ara_req_i.slide_offset,
-              is_stride_np2 : ara_req_i.is_stride_np2,
               direct_slide  : ara_req_i.direct_slide,
               is_mask_instr : ara_req_i.is_mask_instr,
               is_vmsof      : ara_req_i.is_vmsof,

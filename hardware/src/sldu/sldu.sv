@@ -230,77 +230,22 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   elen_t [NrLanes-1:0] sldu_operand;
   logic  [NrLanes-1:0] sldu_operand_valid;
   logic  [NrLanes-1:0] sldu_operand_ready;
-  target_fu_e [NrLanes-1:0] sldu_operand_target_fu_d, sldu_operand_target_fu_q;
+  logic [NrLanes-1:0] sldu_operand_in_valid, sldu_operand_in_ready;
 
-  // Don't handshake if the operands target the addrgen!
-  // Moreover, when computing NP2 slides, loop over the same data!
-  elen_t [NrLanes-1:0] sldu_operand_d;
-  logic [NrLanes-1:0]  sldu_operand_valid_d;
-  logic [NrLanes-1:0]  sldu_operand_ready_q;
-
-  typedef enum logic {
-    NP2_BUFFER_PNT,
-    NP2_RESULT_PNT
-  } np2_result_queue_pnt_e;
-
-  typedef enum logic {
-    NP2_EXT_SEL,
-    NP2_LOOP_SEL
-  } np2_loop_mux_e;
-  np2_loop_mux_e np2_loop_mux_sel_d, np2_loop_mux_sel_q;
-
-  logic slide_np2_buf_valid_d, slide_np2_buf_valid_q;
-  
-  // To have a reference data
-  elen_t [NrLanes-1:0] sldu_operand_ref_d, sldu_operand_ref_q, sldu_operand_ref_p2, sldu_operand_ref;
-  logic [NrLanes-1:0]  sldu_operand_ref_valid_d, sldu_operand_ref_valid_q, sldu_operand_ref_valid;
-  logic [NrLanes-1:0]  sldu_operand_ref_ready;
-
-  for (genvar l = 0; l < NrLanes; l++) begin
+  // The local permutation and ring send use the same buffered lane words.
+  for (genvar l = 0; l < NrLanes; l++) begin : gen_spill
     spill_register #(
       .T(elen_t)
     ) i_sldu_spill_register (
       .clk_i  (clk_i                      ),
       .rst_ni (rst_ni                     ),
-      .valid_i(sldu_operand_valid_d[l]    ),
-      .ready_o(sldu_operand_ready_q[l]    ),
-      .data_i (sldu_operand_d[l]          ),
+      .valid_i(sldu_operand_in_valid[l]   ),
+      .ready_o(sldu_operand_in_ready[l]   ),
+      .data_i (sldu_operand_i[l]          ),
       .valid_o(sldu_operand_valid[l]      ),
       .ready_i(sldu_operand_ready[l]      ),
       .data_o (sldu_operand[l]            )
     );
-    
-    // To buffer the input data for reference
-    // Done since sldu_operand changes for non power of 2 slides
-    spill_register #(
-      .T(elen_t)
-    ) i_sldu_ref_register (
-      .clk_i  (clk_i                      ),
-      .rst_ni (rst_ni                     ),
-      .valid_i(sldu_operand_ref_valid_d[l]    ),
-      .ready_o(),
-      .data_i (sldu_operand_ref_d[l]          ),
-      .valid_o(sldu_operand_ref_valid[l]      ),
-      .ready_i(sldu_operand_ref_ready[l]      ),
-      .data_o (sldu_operand_ref_p2[l]            )
-    );
-  end
-  
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      sldu_operand_ref_q <= '0;
-      sldu_operand_ref_valid_q <= 1'b0;
-    end else begin
-      sldu_operand_ref_q <= sldu_operand_ref_d;
-      sldu_operand_ref_valid_q <= sldu_operand_ref_valid_d;
-    end
-  end
-
-  always_comb begin
-    // Tracking a reference to send ring data
-    sldu_operand_ref_d = np2_loop_mux_sel_q == NP2_EXT_SEL ? sldu_operand_d : sldu_operand_ref_q;
-    sldu_operand_ref_valid_d = np2_loop_mux_sel_q == NP2_EXT_SEL ? sldu_operand_valid_d : sldu_operand_ref_valid_q;
-    sldu_operand_ref = vinsn_issue_q.is_stride_np2 ? sldu_operand_ref_d : sldu_operand_ref_p2;
   end
 
   logic direct_active, direct_start, direct_done;
@@ -317,23 +262,13 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   for (genvar lane = 0; lane < NrLanes; lane++) begin : gen_direct_operands
     assign direct_operand_valid[lane] = sldu_operand_queue_valid_i[lane] &&
                                        sldu_operand_target_fu_i[lane] == ALU_SLDU;
-    assign sldu_operand_d[lane] = sldu_operand_i[lane];
     // Only the issue owner can consume an operand. In particular, the
     // legacy spill must stay empty while a direct slide is being accepted.
-    assign sldu_operand_valid_d[lane] = !direct_active && vinsn_issue_valid_q &&
+    assign sldu_operand_in_valid[lane] = !direct_active && vinsn_issue_valid_q &&
       (vinsn_issue_q.vfu == VFU_SlideUnit ? direct_operand_valid[lane] :
        sldu_red_operand_valid_i[lane]);
     assign sldu_operand_ready_o[lane] = direct_active ? direct_operand_ready[lane] :
-                                       sldu_operand_ready_q[lane] && sldu_operand_valid_d[lane];
-  end
-
-  assign sldu_operand_target_fu_d = sldu_operand_target_fu_i;
-
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni)
-      sldu_operand_target_fu_q <= target_fu_e'(1'b0);
-    else
-      sldu_operand_target_fu_q <= sldu_operand_target_fu_d;
+                                       sldu_operand_in_ready[lane] && sldu_operand_in_valid[lane];
   end
 
   //////////////////////////
@@ -369,38 +304,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
   // Don't upset the masku with a spurious ready
   assign mask_ready_o = direct_active ? direct_mask_ready : mask_ready_q[0] & mask_valid_i[0] & ~vinsn_issue_q.vm & vinsn_issue_valid_q & !(vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu});
-
-  ///////////////////
-  //  NP2 Support  //
-  ///////////////////
-
-  // The SLDU only supports powers of two (p2) strides
-  // Decompose the non-power-of-two (np2) slide in multiple p2 slides
-
-  // We implement the np2 support here and fully process every input packet
-  // singularly to comply with the undisturbed policy. We cannot use the VRF
-  // as intermediate buffer; each VRF write is a commit.
-
-  typedef logic [idx_width(8*NrLanes)-1:0] stride_t;
-
-  stride_t                                  p2_stride_gen_stride_d;
-  logic                                     p2_stride_gen_valid_d;
-  logic                                     p2_stride_gen_update_d;
-  logic [idx_width(idx_width(8*NrLanes)):0] p2_stride_gen_popc_q;
-  logic                                     p2_stride_gen_valid_q;
-
-  p2_stride_gen #(
-    .NrLanes (NrLanes)
-  ) i_p2_stride_gen (
-    .clk_i       (clk_i                 ),
-    .rst_ni      (rst_ni                ),
-    .stride_i    (p2_stride_gen_stride_d),
-    .valid_i     (p2_stride_gen_valid_d ),
-    .update_i    (p2_stride_gen_update_d),
-    .popc_o      (p2_stride_gen_popc_q  ),
-    .stride_p2_o (                      ),
-    .valid_o     (p2_stride_gen_valid_q )
-  );
 
   //////////////////
   //  Reductions  //
@@ -442,14 +345,12 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   //  SLDU DataPath  //
   /////////////////////
 
-  // Input/output non-flat operands
-  elen_t [NrLanes-1:0] sld_op_src;
   elen_t [NrLanes-1:0] sld_op_dst;
 
   sldu_op_dp #(
     .NrLanes(NrLanes)
   ) i_sldu_op_dp (
-    .op_i              (sld_op_src),
+    .op_i              (sldu_operand),
     .sew_i             (vinsn_issue_q.vtype.vsew),
     .slide_up_i        (vinsn_issue_q.op == VSLIDEUP),
     .reduction_i       (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu}),
@@ -468,17 +369,11 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   pe_resp_t pe_resp;
 
   // State of the slide FSM
-  typedef enum logic [3:0] {
+  typedef enum logic [1:0] {
     SLIDE_IDLE,
     SLIDE_RUN,
-    SLIDE_RUN_VSLIDE1UP_FIRST_WORD,
     SLIDE_RUN_OSUM,
-    SLIDE_WAIT_OSUM,
-    SLIDE_NP2_SETUP,
-    SLIDE_NP2_RUN,
-    SLIDE_NP2_COMMIT,
-    SLIDE_NP2_WAIT,
-    SLIDE_LATENCY
+    SLIDE_WAIT_OSUM
   } slide_state_e;
   slide_state_e state_d, state_q;
 
@@ -639,9 +534,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
   logic init_queue_d, init_queue_q;
 
-  localparam int unsigned ADD_LATENCY_SLIDE = 8;
-  logic [idx_width(ADD_LATENCY_SLIDE):0] cnt_latency_q, cnt_latency_d;
-  logic use_latency_q, use_latency_d;
   vlen_t eff_stride_d, eff_stride_q;
 
   // Logic to decide whether to stall receiving packets from the ring
@@ -665,8 +557,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       vl_cluster_q           <= '0;
       init_queue_q           <= 1'b1;
       src_lane_q             <= '0;
-      cnt_latency_q          <= ADD_LATENCY_SLIDE;
-      use_latency_q              <= 1'b0;
       eff_stride_q           <= '0;
       slide_data_accepted_q  <= '0;
       cluster_red_limit_q    <= '0;
@@ -688,8 +578,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       vl_cluster_q           <= vl_cluster_d;
       init_queue_q           <= init_queue_d;  
       src_lane_q             <= src_lane_d;
-      cnt_latency_q          <= cnt_latency_d;
-      use_latency_q              <= use_latency_d;
       eff_stride_q           <= eff_stride_d;
       slide_data_accepted_q  <= slide_data_accepted_d;
       cluster_red_limit_q    <= cluster_red_limit_d;
@@ -743,17 +631,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
     red_stride_cnt_d = red_stride_cnt_q;
 
-    p2_stride_gen_stride_d = '0;
-    p2_stride_gen_valid_d  = 1'b0;
-    p2_stride_gen_update_d = 1'b0;
-
-    np2_loop_mux_sel_d    = np2_loop_mux_sel_q;
-    slide_np2_buf_valid_d = slide_np2_buf_valid_q;
-
     red_stride_cnt_d_wide = {red_stride_cnt_q, red_stride_cnt_q[idx_width(NrLanes)-1]};
-
-    // Slide Unit DP
-    sld_op_src = sldu_operand;
 
     // Ring Interconnect states
     sld_dir_ring = (vinsn_issue_q.op == VSLIDEDOWN) ? 1'b0 : 1'b1;
@@ -781,16 +659,10 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     dst_lane = '0;
     src_lane = '0;
 
-    sldu_operand_ref_ready = '0;
     vl_cluster_d = vl_cluster_q;
     
     init_queue_d = init_queue_q;
     src_lane_d = src_lane_q;
-    
-    cnt_latency_d = cnt_latency_q;
-    use_latency_d = use_latency_q;
-
-    
     eff_stride_d = eff_stride_q;
 
     send_data_ring = 1'b0;
@@ -852,13 +724,11 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
           (vinsn_queue_q.issue_pnt == vinsn_queue_q.ring_pnt) &&
           (!(vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu}) || !sldu_wait_q);
         if (inSync) begin
-          state_d   = vinsn_issue_q.is_stride_np2 ? SLIDE_NP2_SETUP : SLIDE_RUN;
+          state_d   = SLIDE_RUN;
           vrf_pnt_d = '0;
 
           unique case (vinsn_issue_q.op)
             VSLIDEUP: begin
-              automatic int cluster_strides = vinsn_issue_q.stride >> $clog2(8*NrLanes);
-              automatic vlen_t stride = (vinsn_issue_q.stride >> int'(vinsn_issue_q.vtype.vsew));
               automatic vlen_t eff_stride;
               
               // Supporting only slides by 1 for now.
@@ -870,14 +740,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               vrf_pnt_d = vinsn_issue_q.stride >> ($clog2(8*NrLanes) + num_clusters_i);
               src_lane_d = '0;
               
-              // If the stride is more than 4 but not multiple of 4
-              // Then we have 2 adjacent clusters sending packets to the same destination cluster
-              // In this scenario, the closest cluster can send the next transaction quicker reaching the destination before the previous data 
-              // from the farther cluster reaches the destination.
-              // This should be avoided. The simple solution is to wait for a few clocks before sending the next set of packets.
-              if ((stride > NrLanes) && (stride[1:0]!=0))
-                use_latency_d = 1'b1;
-
               eff_stride = vinsn_issue_q.stride - (vrf_pnt_d * (ELENB * tot_lanes));
               eff_stride_d = eff_stride;
               
@@ -891,9 +753,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               // Initialize be-enable-generation ancillary signals
               output_limit_d = issue_cnt_d;  
 
-              // Go to SLIDE_RUN_VSLIDE1UP_FIRST_WORD if this is a vslide1up instruction
-              if (vinsn_issue_q.use_scalar_op)
-                state_d = SLIDE_RUN_VSLIDE1UP_FIRST_WORD;
             end
             VSLIDEDOWN: begin
               automatic vlen_t cluster_strides = vinsn_issue_q.stride >> ($clog2(8*NrLanes) + num_clusters_i);
@@ -915,9 +774,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               end
               src_lane_d = '0;
               vrf_pnt_d = '0;
-
-              if ((eff_elem_stride > NrLanes) && (eff_elem_stride[1:0]!=0))
-                use_latency_d = 1'b1;
 
               if (eff_elem_stride == 0) begin
                 n_ring_out_d = 0;
@@ -978,7 +834,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         end
       end
 
-      SLIDE_RUN, SLIDE_RUN_VSLIDE1UP_FIRST_WORD, SLIDE_NP2_COMMIT: begin
+      SLIDE_RUN: begin
         // Are we ready?
         if ((broadcasting_q ? (broadcast_cnt_q != 0 &&
             (broadcast_cnt_q < send_broadcast_q || cluster_id_i == 0)) : &sldu_operand_valid) && !result_queue_full && (!slide_word_needs_mask || (|mask_valid_q)) &&
@@ -1008,7 +864,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               for (int b = 0; b < ELENB; b++) begin
                 result_queue_d[result_queue_write_pnt_q][lane].wdata[8*b +: 8] =
                   out_en_flat[lane * ELENB + b] ? sld_op_dst[lane][8*b +: 8] :
-                                                 sldu_operand_ref[lane][8*b +: 8];
+                                                 sldu_operand[lane][8*b +: 8];
               end
             end
             init_queue_d = 1'b0;
@@ -1025,7 +881,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
           // Also decide whether to use the ring or not for reductions.
           if (vinsn_issue_q.op inside {VSLIDEUP, VSLIDEDOWN}) begin
             
-            if (n_ring_out_d &&
+            if (n_ring_out_q != 0 &&
                 !((vinsn_issue_q.op == VSLIDEDOWN) && (cluster_id_i == 0) &&
                   (vinsn_issue_q.vtype.vsew == EW64) && (vrf_pnt_q == 0))) begin
               // Slide operation
@@ -1051,26 +907,21 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
                 dst_lane = dstlane[$clog2(NrLanes)-1:0];
               end
 
-              fifo_ring_out = sldu_operand_ref[src_lane];
+              fifo_ring_out = sldu_operand[src_lane];
               fifo_ring_valid_out = 1'b1;
               if (fifo_ring_ready_inp) begin
                 n_ring_out_d = n_ring_out_q - 1;
-                // If this was the last packet to be send on the ring, update pointer
-                update_inp_op_pnt = (n_ring_out_q >= 1) ? 1'b1 : 1'b0;
+                update_inp_op_pnt = 1'b1;
                 src_lane_d = src_lane_q + 1;
               end
-            end else if (n_ring_out_d) begin
+            end else begin
               update_inp_op_pnt = 1'b1;
             end
 
-            if (n_ring_in_q == 0) begin
-              update_inp_op_pnt = 1'b1;
+            // Keep the buffered word until its outgoing packet has been accepted,
+            // including words that do not need an incoming packet.
+            if (update_inp_op_pnt && n_ring_in_q == 0)
               slide_result_valid = 1'b1;
-            end
-
-            if (n_ring_out_d == 0) begin
-              update_inp_op_pnt = 1'b1;
-            end
 
           end else begin
             // Reduction operation
@@ -1193,25 +1044,17 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
             end
           end
 
-          // In Jump to SLIDE_RUN if stride is P2
-          if (state_q != SLIDE_NP2_COMMIT)
-            state_d = SLIDE_RUN;
-
           // Read a full word from the VRF or finished the instruction
           if (in_pnt_d == NrLanes * 8) begin
             // Reset the pointer and ask for a new operand
             in_pnt_d           = '0;
             sldu_operand_ready = {NrLanes{!broadcasting_q}};
-            sldu_operand_ref_ready = {NrLanes{!broadcasting_q}};
             
             // Left-rotate the logarithmic counter. Hacky way to write it, but it's to
             // deal with the 2-lanes design without complaints from Verilator...
             // wide signal to please the tool
             red_stride_cnt_d_wide = {red_stride_cnt_q, red_stride_cnt_q[idx_width(NrLanes)-1]};
             red_stride_cnt_d      = red_stride_cnt_d_wide[idx_width(NrLanes)-1:0];
-
-            // Reset the input data mux
-            np2_loop_mux_sel_d = NP2_EXT_SEL;
 
           end
 
@@ -1239,15 +1082,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
             end
 
             src_lane_d = '0;
-
-            // Go to an intermediate state
-            if (state_q == SLIDE_NP2_COMMIT) begin
-              // Jump to NP2 setup again
-              state_d = SLIDE_NP2_SETUP;
-            end
-
-            if (use_latency_q)
-              state_d = SLIDE_LATENCY;
 
             if (issue_cnt_q <= 8*NrLanes) begin
                 // Assertion: issue_cnt_q should not be 0 at this point
@@ -1280,21 +1114,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
             end
           end
         end
-        if (state_q == SLIDE_NP2_COMMIT)
-          if (slide_np2_buf_valid_q && sldu_operand_ready_q[0])
-            // Reset the buffer-valid if the buffer is read, by default
-            slide_np2_buf_valid_d = 1'b0;
-
-      end
-      SLIDE_LATENCY: begin
-        if (cnt_latency_q) begin
-          cnt_latency_d = cnt_latency_q - 1;
-        end else begin
-          cnt_latency_d = ADD_LATENCY_SLIDE;
-          state_d = vinsn_issue_q.is_stride_np2 ? SLIDE_NP2_SETUP : SLIDE_RUN;
-        end
-        if (sldu_operand_queue_valid_i[0])
-          np2_loop_mux_sel_d = NP2_LOOP_SEL;
       end
       SLIDE_RUN_OSUM: begin
         // Short Note: For ordered sum reduction instruction, only one lane has a valid data, and it is sent to the next lane
@@ -1333,53 +1152,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         // Wait one cycle for the last result processing
         commit_cnt_d = 1'b0;
         state_d      = SLIDE_IDLE;
-      end
-      SLIDE_NP2_SETUP: begin
-        // Prepare the write pointer
-        result_queue_write_pnt_d = NP2_BUFFER_PNT;
-        // Prepare the read pointer
-        result_queue_read_pnt_d = NP2_RESULT_PNT;
-        // Setup the mux sel as soon as we get one operand
-        if (sldu_operand_queue_valid_i[0])
-          np2_loop_mux_sel_d = NP2_LOOP_SEL;
-        // Setup the p2-stride generator
-        p2_stride_gen_stride_d = stride_t'(eff_stride_d >> vinsn_issue_q.vtype.vsew); // stride_t'(vinsn_issue_q.stride >> vinsn_issue_q.vtype.vsew);
-        p2_stride_gen_stride_d = {'0, p2_stride_gen_stride_d[$clog2(NrLanes)-1:0]}; // Maximum slide amount of only to NrLanes-1
-        p2_stride_gen_valid_d  = 1'b1;
-        // Start processing the first VRF chunk as soon as the result queue is completely empty
-        if (np2_loop_mux_sel_q == NP2_LOOP_SEL && result_queue_empty) begin
-          state_d = SLIDE_NP2_RUN;
-        end
-      end
-      SLIDE_NP2_RUN: begin
-        // Reset the buffer-valid if the buffer is read, by default
-        if (slide_np2_buf_valid_q && sldu_operand_ready_q[0])
-          slide_np2_buf_valid_d = 1'b0;
-        // Slide the operands as soon as valid
-        if (&sldu_operand_valid) begin
-          for (int unsigned l = 0; l < NrLanes; l++)
-            result_queue_d[result_queue_write_pnt_q][l].wdata = sld_op_dst[l];
-          slide_np2_buf_valid_d = 1'b1;
-          // Operands correctly read
-          sldu_operand_ready     = '1;
-          // Update the p2 stride
-          p2_stride_gen_update_d = 1'b1;
-          // Commit the final result
-          if (p2_stride_gen_popc_q == {'0, 1'b1} && result_queue_empty) begin
-            state_d = SLIDE_NP2_COMMIT;
-            // Prepare the write pointer
-            result_queue_write_pnt_d = NP2_RESULT_PNT;
-            // Ring data should also update to this pointer
-            result_queue_write_pnt_ring_d = NP2_RESULT_PNT;
-          end
-        end
-      end
-      SLIDE_NP2_WAIT: begin
-        if (result_queue_empty) begin
-          result_queue_read_pnt_d  = NP2_RESULT_PNT;
-          result_queue_write_pnt_d = NP2_RESULT_PNT;
-          state_d = SLIDE_NP2_COMMIT;
-        end
       end
       default:;
     endcase
@@ -2138,8 +1910,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       pe_resp_o             <= '0;
       result_final_gnt_q    <= '0;
       red_stride_cnt_q      <= 1;
-      np2_loop_mux_sel_q    <= NP2_EXT_SEL;
-      slide_np2_buf_valid_q <= 1'b0;
     end else begin
       vinsn_running_q       <= vinsn_running_d;
       issue_cnt_q           <= issue_cnt_d;
@@ -2152,8 +1922,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       pe_resp_o             <= pe_resp;
       result_final_gnt_q    <= result_final_gnt_d;
       red_stride_cnt_q      <= red_stride_cnt_d;
-      np2_loop_mux_sel_q    <= np2_loop_mux_sel_d;
-      slide_np2_buf_valid_q <= slide_np2_buf_valid_d;    
     end
   end
 
