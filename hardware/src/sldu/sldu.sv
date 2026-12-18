@@ -95,8 +95,15 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   // We store a certain number of in-flight vector instructions
   localparam VInsnQueueDepth = SlduInsnQueueDepth;
 
+  typedef struct packed {
+    vlen_t rows;
+    logic  has_tail;
+    logic  short_tail;
+  } slide_packet_shape_t;
+
   struct packed {
     pe_req_t [VInsnQueueDepth-1:0] vinsn;
+    slide_packet_shape_t [VInsnQueueDepth-1:0] packet_shape;
 
     // Each instruction can be in one of the three execution phases.
     // - Being accepted (i.e., it is being stored for future execution in this
@@ -123,6 +130,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   } vinsn_queue_d, vinsn_queue_q;
 
   pe_req_t vinsn_issue_q;
+  slide_packet_shape_t slide_issue_shape_q;
   logic vinsn_issue_valid_q;
 
   // Is the vector instruction queue full?
@@ -131,6 +139,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
   // Do we have a vector instruction ready to be issued?
   `FF(vinsn_issue_q, vinsn_queue_d.vinsn[vinsn_queue_d.issue_pnt], '0)
+  `FF(slide_issue_shape_q, vinsn_queue_d.packet_shape[vinsn_queue_d.issue_pnt], '0)
   `FF(vinsn_issue_valid_q, vinsn_queue_d.issue_cnt != '0, 1'b0)
 
   // Do we have a vector instruction with results being committed?
@@ -892,7 +901,8 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               eff_stride_d = eff_stride;
               
               n_ring_out_d = eff_stride == 0 ? '0 :
-                vslideup_ring_packets_out(vinsn_issue_q, cluster_id_i, last_cluster_id_issue);
+                slideup_ring_packets(slide_issue_shape_q, vinsn_issue_q.vtype.vsew,
+                                     cluster_id_i == last_cluster_id_issue);
    
               // Initialize counters
               issue_cnt_d = vinsn_issue_q.vl << int'(vinsn_issue_q.vtype.vsew);
@@ -931,7 +941,9 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               if (eff_elem_stride == 0) begin
                 n_ring_out_d = 0;
               end else begin
-                n_ring_out_d = vslidedown_ring_packets_out(vinsn_issue_q, cluster_id_i, last_cluster_id_issue);
+                n_ring_out_d = trim_slide_packets(slide_issue_shape_q.rows,
+                  cluster_id_i == 0 && (vinsn_issue_q.vtype.vsew == EW64 ||
+                                        vinsn_issue_q.vl_cluster <= tot_lanes));
               end   
 
               eff_stride_d = eff_stride;
@@ -1773,7 +1785,8 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
           ring_cnt_d = ring_vinsn.op inside {VSLIDEUP, VSLIDEDOWN}
                         ? ring_vinsn.vl << int'(ring_vinsn.vtype.vsew)
                         : (NrLanes * ($clog2(NrLanes))) << EW64;
-          n_ring_in_d = slide_ring_packets_in(ring_vinsn, cluster_id_i);
+          n_ring_in_d = slide_ring_packets_in(ring_vinsn,
+            vinsn_queue_q.packet_shape[vinsn_queue_d.ring_pnt], cluster_id_i);
 
           // Add packets for inter cluster reduction
           if (ring_vinsn.vfu inside {VFU_Alu, VFU_MFpu}) begin
@@ -1812,13 +1825,16 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       vinsn_running_d[pe_req_i.id]                  = 1'b1;
 
 
-      // Calculate the slide offset inside the vector register
-      if (pe_req_i.op inside {VSLIDEUP, VSLIDEDOWN})
-        vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt].stride = pe_req_i.stride << int'(pe_req_i.vtype.vsew);
-      
       // Always move 64-bit packs of data from one lane to the other
       if (pe_req_i.vfu inside {VFU_Alu, VFU_MFpu})
         vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt].vtype.vsew = EW64;
+
+      if (pe_req_i.op inside {VSLIDEUP, VSLIDEDOWN}) begin
+        // Store the byte offset and packet shape with the instruction for issue and ring receive.
+        vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt].stride = pe_req_i.stride << int'(pe_req_i.vtype.vsew);
+        vinsn_queue_d.packet_shape[vinsn_queue_q.accept_pnt] =
+          slide_packet_shape(pe_req_i.vl, vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt].vtype.vsew);
+      end
 
       if (vinsn_queue_d.commit_cnt == '0) begin
         automatic elen_t stride = vinsn_queue_d.vinsn[vinsn_queue_q.commit_pnt].stride;
@@ -1852,7 +1868,8 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         ring_cnt_d = pe_req_i.op inside {VSLIDEUP, VSLIDEDOWN}
                    ? pe_req_i.vl << int'(pe_req_i.vtype.vsew)
                    : (NrLanes * ($clog2(NrLanes))) << EW64;
-        n_ring_in_d = slide_ring_packets_in(ring_vinsn, cluster_id_i);
+        n_ring_in_d = slide_ring_packets_in(ring_vinsn,
+          vinsn_queue_d.packet_shape[vinsn_queue_q.accept_pnt], cluster_id_i);
 
         // Add packets for inter cluster reduction
         if (pe_req_i.vfu inside {VFU_Alu, VFU_MFpu}) begin
@@ -1896,53 +1913,35 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
   //// Helper functions for handling ring data and slide operations ////
 
-  function automatic vlen_t vslideup_ring_packets_out(
-    input pe_req_t insn,
-    input id_cluster_t cluster_id,
-    input id_cluster_t last_cluster_id
+  function automatic slide_packet_shape_t slide_packet_shape(
+    input vlen_t vl,
+    input rvv_pkg::vew_e sew
   );
-    automatic vlen_t elements_per_word = NrLanes << (3-int'(insn.vtype.vsew));
-    automatic int elements_in_last_word = insn.vl % elements_per_word;
-    vslideup_ring_packets_out = (insn.vl + elements_per_word - 1) / elements_per_word;
-    // If cluster with last element, do not send a ring packet if less than NrLanes elements
-    if (cluster_id == last_cluster_id) begin
-      if ((insn.vtype.vsew == EW64) || 
-          ((elements_in_last_word <= NrLanes) && (elements_in_last_word > 0))) begin
-        vslideup_ring_packets_out = (vslideup_ring_packets_out > 0) ? vslideup_ring_packets_out-1 : 0;
-      end
-    end
-  endfunction: vslideup_ring_packets_out
+    localparam int unsigned WordShiftWidth = $clog2($clog2(NrLanes) + int'(EW64) + 1);
+    automatic logic [WordShiftWidth-1:0] word_shift =
+      WordShiftWidth'(slide_word_shift(sew, NrLanes, '0));
+    automatic vlen_t tail_mask = (vlen_t'(1) << word_shift) - 1'b1;
+    automatic vlen_t tail = vl & tail_mask;
+    automatic slide_packet_shape_t shape;
 
-  function automatic vlen_t vslidedown_ring_packets_out(
-    input pe_req_t insn,
-    input id_cluster_t cluster_id,
-    input id_cluster_t last_cluster_id
-  );
-    automatic vlen_t elements_per_word = NrLanes << (3-int'(insn.vtype.vsew));
-    vslidedown_ring_packets_out = (insn.vl + elements_per_word - 1) / elements_per_word;
-    if (cluster_id == 0) begin
-      if ((insn.vtype.vsew == EW64) || (insn.vl_cluster <= tot_lanes)) begin
-        vslidedown_ring_packets_out = (vslidedown_ring_packets_out > 0) ? vslidedown_ring_packets_out-1 : 0;
-      end
-    end
-  endfunction: vslidedown_ring_packets_out
+    shape.has_tail = tail != 0;
+    shape.short_tail = shape.has_tail && tail <= vlen_t'(NrLanes);
+    shape.rows = (vl >> word_shift) + vlen_t'(shape.has_tail);
+    return shape;
+  endfunction
 
-  function automatic vlen_t vslideup_ring_packets_in(
-    input pe_req_t insn,
-    input id_cluster_t cluster_id,
-    input id_cluster_t last_cluster_id
+  function automatic vlen_t trim_slide_packets(input vlen_t rows, input logic trim);
+    return trim && rows != 0 ? rows - 1'b1 : rows;
+  endfunction
+
+  function automatic vlen_t slideup_ring_packets(
+    input slide_packet_shape_t shape,
+    input rvv_pkg::vew_e sew,
+    input logic boundary_cluster
   );
-    automatic vlen_t elements_per_word = NrLanes << (3-int'(insn.vtype.vsew));
-    automatic int elements_in_last_word = insn.vl % elements_per_word;
-    vslideup_ring_packets_in = (insn.vl + elements_per_word - 1) / elements_per_word;
-    // If cluster 0, receive 1 less packet if it has less than elements_per_word elements
-    if (cluster_id == 0) begin
-      if ((insn.vtype.vsew == EW64) || 
-          ((elements_in_last_word <= NrLanes) && (elements_in_last_word > 0))) begin
-        vslideup_ring_packets_in = (vslideup_ring_packets_in > 0) ? vslideup_ring_packets_in-1 : 0;
-      end
-    end
-  endfunction: vslideup_ring_packets_in
+    // Trim the sender at the last participating cluster and the receiver at cluster 0.
+    return trim_slide_packets(shape.rows, boundary_cluster && (sew == EW64 || shape.short_tail));
+  endfunction
 
   function automatic vlen_t cluster_elements(
     input vlen_t vl_total,
@@ -1953,36 +1952,25 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
   function automatic vlen_t vslidedown_ring_packets_in(
     input pe_req_t insn,
+    input slide_packet_shape_t shape,
     input id_cluster_t cluster_id,
     input id_cluster_t last_cluster_id
   );
-    automatic vlen_t elements_per_word = NrLanes << (3-int'(insn.vtype.vsew));
-    automatic int elements_in_last_word = insn.vl % elements_per_word;
-    vslidedown_ring_packets_in = (insn.vl + elements_per_word - 1) / elements_per_word;
-    if ((insn.vl <= NrLanes) && (cluster_id == last_cluster_id))  begin 
-      vslidedown_ring_packets_in = 0;
-    end else begin
-      if (insn.vtype.vsew == EW64) begin 
-        // For EW64 last cluster needs to recieve 1 less packet
-        if (cluster_id == last_cluster_id) begin
-          vslidedown_ring_packets_in = (vslidedown_ring_packets_in > 0) ? vslidedown_ring_packets_in-1 : 0;
-        end
-      end else begin
-        // Other element widths, all cluster recieve a packet
-        // Edge cluster receives 1 more packet
-        if (cluster_id != max_cluster_id) begin
-          if (cluster_id == last_cluster_id) begin
-            if ((elements_in_last_word <= NrLanes) && (elements_in_last_word > 0)) begin
-              vslidedown_ring_packets_in = (vslidedown_ring_packets_in > 0) ? vslidedown_ring_packets_in-1 : 0;
-            end
-          end
-        end else begin
-          if ((cluster_id != last_cluster_id) && (elements_in_last_word == 0)) begin
-            vslidedown_ring_packets_in = (vslidedown_ring_packets_in > 0) ? vslidedown_ring_packets_in+1 : 0;
-          end
-        end
-      end
-    end
+    automatic logic last_participant = cluster_id == last_cluster_id;
+
+    if (last_participant && insn.vl <= vlen_t'(NrLanes))
+      return '0;
+
+    if (last_participant && (insn.vtype.vsew == EW64 ||
+                            (cluster_id != max_cluster_id && shape.short_tail)))
+      return trim_slide_packets(shape.rows, 1'b1);
+
+    // The end of the ring can receive a wraparound packet for a full final row.
+    if (insn.vtype.vsew != EW64 && cluster_id == max_cluster_id && !last_participant &&
+        !shape.has_tail && shape.rows != 0)
+      return shape.rows + 1'b1;
+
+    return shape.rows;
   endfunction: vslidedown_ring_packets_in
 
   // n_ring_in belongs to the ring stage. Initialize it together with ring_cnt
@@ -1990,6 +1978,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   // the instruction that just completed.
   function automatic vlen_t slide_ring_packets_in(
     input pe_req_t insn,
+    input slide_packet_shape_t shape,
     input id_cluster_t cluster_id
   );
     automatic vlen_cluster_t rem = insn.vl_cluster & (vlen_cluster_t'(tot_lanes) - 1);
@@ -2002,14 +1991,14 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     unique case (insn.op)
       VSLIDEUP: begin
         slide_ring_packets_in = eff_stride == 0 ? '0 :
-          vslideup_ring_packets_in(insn, cluster_id, last_cluster);
+          slideup_ring_packets(shape, insn.vtype.vsew, cluster_id == 0);
       end
       VSLIDEDOWN: begin
         if (insn.vl == 0 || eff_stride == 0 ||
             ((cluster_id == 0) && (insn.vl_cluster <= tot_lanes) && !insn.use_scalar_op)) begin
           slide_ring_packets_in = '0;
         end else begin
-          slide_ring_packets_in = vslidedown_ring_packets_in(insn, cluster_id, last_cluster);
+          slide_ring_packets_in = vslidedown_ring_packets_in(insn, shape, cluster_id, last_cluster);
         end
       end
       default: slide_ring_packets_in = '0;
