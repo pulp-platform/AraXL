@@ -301,6 +301,64 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     req.req_valid = 0;
   endtask
 
+  task automatic check_slide_mask_layout(input int clusters, input int cluster,
+                                         input bit scalar_slide);
+    vew_e mask_width;
+    mask_width = scalar_slide ? EW32 : EW8;
+    rst_n = 0;
+    req = '0;
+    backend_resp_valid = 0;
+    store_complete = 0;
+    rs_load_complete = 0;
+    store_pending = 0;
+    log_clusters = num_cluster_t'($clog2(clusters));
+    cluster_id = id_cluster_t'(cluster);
+    repeat (2) @(negedge clk);
+    rst_n = 1;
+
+    configure(4 * clusters, mask_width);
+    for (int reg_index = 0; reg_index <= (scalar_slide ? 0 : 8); reg_index += 8) begin
+      req.insn.instr = vle(mask_width, 5'(reg_index));
+      req.req_valid = 1;
+      @(negedge clk);
+      backend_resp_valid = 1;
+      @(negedge clk);
+      backend_resp_valid = 0;
+      req.req_valid = 0;
+    end
+
+    configure(3, EW32);
+    // vslideup.vx or vfslide1down.vf v16, v8, x1/f1, v0.t.
+    req.insn.instr = ((scalar_slide ? 15 : 14) << 26) | (8 << 20) | (1 << 15) |
+                     ((scalar_slide ? 5 : 4) << 12) | (16 << 7) | 32'h57;
+    req.rs1 = 1;
+    req.req_valid = 1;
+    store_pending = 1;
+    hold_layout_for_store(clusters, cluster);
+    finish_layout_reshuffle(clusters, 0, mask_width, EW8_MASK);
+    // The generic slide also needs its data source converted to the selected SEW.
+    if (!scalar_slide) finish_layout_reshuffle(clusters, 8, mask_width, EW32);
+    #1;
+    if (!resp.req_ready || resp.error)
+      $fatal(1, "Slide did not resume after the mask reload C=%0d c=%0d", clusters, cluster);
+    @(posedge clk);
+    #1;
+    if (backend_valid != (!scalar_slide || cluster == 0) ||
+        (backend_valid && (backend_req.is_reshuffle ||
+         backend_req.op != (scalar_slide ? VSLIDEDOWN : VSLIDEUP) ||
+         backend_req.direct_slide != !scalar_slide || backend_req.vm != (cluster != 0))))
+      $fatal(1, "Wrong slide request after the mask reload C=%0d c=%0d", clusters, cluster);
+    @(negedge clk);
+    req.req_valid = 0;
+    @(negedge clk);
+    req.req_valid = 1;
+    #1;
+    if (!resp.req_ready || resp.error)
+      $fatal(1, "Slide requested another conversion for packed v0 C=%0d c=%0d", clusters, cluster);
+    @(negedge clk);
+    req.req_valid = 0;
+  endtask
+
   // A later operand may name the register whose layout was just updated.
   task automatic check_aliased_width_reshuffle(input int clusters);
     rst_n = 0;
@@ -721,7 +779,9 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
         check_layout_round_trip(clusters, c, 1, 0, EW8, EW8, 1);
         for (int kind = 1; kind <= 3; kind++)
           check_layout_round_trip(clusters, c, 1, kind, EW8, EW8, 1);
-        cases += 5;
+        check_slide_mask_layout(clusters, c, 0);
+        check_slide_mask_layout(clusters, c, 1);
+        cases += 7;
       end
       $display("RESHUFFLE DISPATCHER PASS C=%0d", clusters);
     end
@@ -771,7 +831,7 @@ module ara_dispatcher_runtime_case(output logic done = 0);
   task automatic check_helpers(input int clusters, input vew_e width);
     pe_req_t insn;
     int lengths[16], offsets[6];
-    int round_elements, word_elements, padded, available, prefix, required, expected;
+    int round_elements, word_elements, rows, max_rows, source_start, source_end, expected;
     round_elements = Lanes * clusters;
     word_elements = round_elements * (ELENB >> width);
     lengths = '{1, 3, 4, 5, round_elements-1, round_elements, round_elements+1,
@@ -791,23 +851,21 @@ module ara_dispatcher_runtime_case(output logic done = 0);
         insn.vtype.vlmul = LMUL_1;
         insn.eew_vs2 = width;
         insn.vl_cluster = vlen_cluster_t'(lengths[v]);
-        insn.tot_slide = elen_t'(offsets[s]);
-        insn.start_generic_slide = 1;
-        prefix = (offsets[s] / word_elements) * (ELENB >> width);
-        if (slide_word_shift(width, Lanes, log_clusters) != $clog2(word_elements) ||
-            slide_prefix_lane_elements(insn, Lanes, log_clusters) != prefix)
-          $fatal(1, "Slide prefix mismatch C=%0d EW=%0d offset=%0d", clusters, width, offsets[s]);
-        padded = ((lengths[v] + round_elements - 1) / round_elements +
-                  (offsets[s] % word_elements == 0 ? 1 :
-                   (offsets[s] % word_elements + round_elements - 1) / round_elements)) * Lanes;
-        if (slidedown_padded_vl(insn, Lanes, log_clusters) != padded)
-          $fatal(1, "Slide padding mismatch C=%0d EW=%0d VL=%0d", clusters, width, lengths[v]);
-        available = (VLENB >> width) / Lanes;
-        available = prefix < available ? available - prefix : 0;
-        required = padded / Lanes;
-        expected = available < required ? available : required;
-        if (slidedown_lane_vl(insn, Lanes, log_clusters) != expected)
-          $fatal(1, "Slide source bounds mismatch C=%0d EW=%0d", clusters, width);
+        insn.slide_offset = vlen_cluster_t'(offsets[s]);
+        if (slide_word_shift(width, Lanes, log_clusters) != $clog2(word_elements))
+          $fatal(1, "Slide row size mismatch C=%0d EW=%0d", clusters, width);
+        rows = (lengths[v] + word_elements - 1) / word_elements;
+        max_rows = VLENB / (Lanes * ELENB);
+        source_start = offsets[s] / word_elements;
+        source_end = source_start + rows + int'(offsets[s] % word_elements != 0);
+        expected = (source_end < max_rows ? source_end : max_rows) - source_start;
+        if (slide_source_rows(insn, Lanes, log_clusters) != expected)
+          $fatal(1, "Slidedown source bounds mismatch C=%0d EW=%0d", clusters, width);
+        if (offsets[s] < lengths[v]) begin
+          insn.op = VSLIDEUP;
+          if (slide_source_rows(insn, Lanes, log_clusters) != rows - source_start)
+            $fatal(1, "Slideup source bounds mismatch C=%0d EW=%0d", clusters, width);
+        end
       end
     end
   endtask
@@ -833,23 +891,26 @@ module ara_dispatcher_runtime_case(output logic done = 0);
       $fatal(1, "Runtime configuration rejected C=%0d EW=%0d", clusters, width);
     @(posedge clk);
     @(negedge clk);
-    // vslideup.vx v8, v16, x1: aligned m8 groups, one global word plus three steps.
+    // vslideup.vx v8, v16, x1: aligned m8 groups, offset by one row plus three elements.
     req.insn.instr = (14 << 26) | (1 << 25) | (16 << 20) |
                      (1 << 15) | (4 << 12) | (8 << 7) | 32'h57;
     req.rs1 = elen_t'(word_elements + 3);
     #1;
-    if (resp.error || dut.slide_steps != 3)
-      $fatal(1, "Decoded slide mismatch C=%0d EW=%0d error=%0b steps=%0d",
-             clusters, width, resp.error, dut.slide_steps);
+    if (resp.error || !resp.req_ready)
+      $fatal(1, "Decoded slide mismatch C=%0d EW=%0d error=%0b", clusters, width, resp.error);
     @(posedge clk);
     #1;
     if (!backend_valid || backend_req.op != VSLIDEUP ||
-        backend_req.tot_slide != elen_t'(word_elements + 3) ||
-        !backend_req.start_generic_slide || backend_req.stride != 1 ||
+        backend_req.slide_offset != vlen_cluster_t'(word_elements + 3) ||
+        !backend_req.direct_slide || backend_req.stride != 0 || backend_req.vs2 != 16 ||
         backend_req.vl != local_elements(total, clusters, id))
       $fatal(1, "Backend slide metadata mismatch C=%0d id=%0d EW=%0d", clusters, id, width);
     @(negedge clk);
     req.req_valid = 0;
+    @(posedge clk);
+    #1;
+    if (backend_valid)
+      $fatal(1, "Slide generated a second backend request C=%0d id=%0d EW=%0d", clusters, id, width);
   endtask
 
   initial begin

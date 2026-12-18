@@ -14,8 +14,8 @@ module sldu_tb;
   pe_req_t req;
   logic [MaxClusters-1:0] req_valid, req_ready, red_done, broadcast_valid;
   logic [MaxClusters-1:0] ring_valid, ring_ready, ring_in_valid, ring_in_ready;
-  remote_data_t [MaxClusters-1:0] ring_out, ring_in, packet_data;
-  logic [MaxClusters-1:0] packet_valid;
+  remote_data_t [MaxClusters-1:0] ring_out, ring_in, packet_data, packet_data_d;
+  logic [MaxClusters-1:0] packet_valid, packet_valid_d;
   iota_carry_t [MaxClusters-1:0] iota_tx;
   vlen_cluster_t [MaxClusters-1:0] iota_rx;
   logic [MaxClusters-1:0] iota_tx_valid = '0, iota_rx_ready = '0;
@@ -29,22 +29,56 @@ module sldu_tb;
   logic sync, sync_q;
   int active, cycle;
 
+  typedef logic [L-1:0][ELENB-1:0] lane_be_t;
+  typedef logic [L-1:0][9:0] lane_addr_t;
+  logic direct_mode = 0, row_ack;
+  logic [MaxClusters-1:0] row_phase, mask_ready;
+  logic [MaxClusters-1:0][L-1:0] slide_valid, write_valid, write_final;
+  elen_t [MaxClusters-1:0][L-1:0] slide_operand, write_data;
+  lane_be_t [MaxClusters-1:0] slide_mask, write_be;
+  lane_addr_t [MaxClusters-1:0] write_addr;
+  int source_row[MaxClusters][L], mask_row[MaxClusters], direct_cycle;
+
   for (genvar c=0; c<MaxClusters; c++) begin: clusters
+    pe_req_t local_req;
+    logic [L-1:0] mask_valid;
+    target_fu_e [L-1:0] targets;
+    assign targets = {L{ALU_SLDU}};
+
+    always_comb begin
+      local_req = req;
+      if (direct_mode) begin
+        local_req.vl = cluster_local_vl(req.vl_cluster, L, log_clusters, id_cluster_t'(c));
+        local_req.vstart = cluster_local_vl(vlen_cluster_t'(req.vstart), L,
+                                            log_clusters, id_cluster_t'(c));
+      end
+      mask_valid = {L{direct_mode && direct_cycle >= 26 && mask_row[c] * L < local_req.vl}};
+      for (int lane=0; lane<L; lane++) begin
+        slide_operand[c][lane] = 1 +
+          ((source_row[c][lane] + int'(req.op == VSLIDEDOWN)) * cluster_count + c) * L + lane;
+        // Delay the last cluster's last operand in every row.
+        slide_valid[c][lane] = direct_mode && source_row[c][lane] < 4 &&
+          (c != cluster_count-1 || lane != L-1 || direct_cycle >= (source_row[c][lane] + 1) * 12);
+        slide_mask[c][lane] = {ELENB{((mask_row[c] * cluster_count + c) * L + lane) % 3 != 1}};
+      end
+    end
+
     sldu #(.NrLanes(L), .vaddr_t(logic [9:0])) dut (
       .clk_i(clk), .rst_ni(rst_n && c < cluster_count), .cluster_id_i(id_cluster_t'(c)),
-      .num_clusters_i(log_clusters), .pe_req_i(req),
-      .pe_req_valid_i(req_valid[c]), .pe_req_ready_o(req_ready[c]),
+      .num_clusters_i(log_clusters), .pe_req_i(local_req),
+      .pe_req_valid_i(req_valid[c]), .pe_req_ready_o(req_ready[c]), .idle_o(),
       .pe_vinsn_running_i(running[c]), .pe_resp_o(resp[c]),
-      .sldu_operand_i(operands), .sldu_operand_target_fu_i('0),
-      .sldu_operand_queue_valid_i('0), .sldu_red_operand_valid_i(input_valid[c]),
-      .sldu_operand_ready_o(operand_ready[c]), .sldu_result_req_o(),
-      .sldu_result_id_o(), .sldu_result_addr_o(), .sldu_result_wdata_o(),
-      .sldu_result_be_o(), .sldu_result_gnt_i(grants[c]),
-      .sldu_result_final_gnt_i(grants[c]), .sldu_issue_mux_sel_o(),
+      .sldu_operand_i(direct_mode ? slide_operand[c] : operands), .sldu_operand_target_fu_i(targets),
+      .sldu_operand_queue_valid_i(slide_valid[c]), .sldu_red_operand_valid_i(input_valid[c] & {L{!direct_mode}}),
+      .sldu_operand_ready_o(operand_ready[c]), .sldu_result_req_o(write_valid[c]),
+      .sldu_result_id_o(), .sldu_result_addr_o(write_addr[c]), .sldu_result_wdata_o(write_data[c]),
+      .sldu_result_be_o(write_be[c]), .sldu_result_gnt_i(grants[c]),
+      .sldu_result_final_gnt_i(direct_mode ? write_final[c] : grants[c]), .sldu_issue_mux_sel_o(),
       .sldu_commit_mux_sel_o(), .sldu_red_valid_o(red_valid[c]),
       .sldu_red_pending_o(), .sldu_red_completed_o(red_done[c]),
-      .sldu_completed_sync_i(sync_q), .mask_i('1), .mask_valid_i('0),
-      .mask_ready_o(), .sldu_ring_o(ring_out[c]),
+      .sldu_completed_sync_i(sync_q), .slide_phase_o(row_phase[c]), .slide_phase_ack_i(row_ack),
+      .mask_i(slide_mask[c]), .mask_valid_i(mask_valid),
+      .mask_ready_o(mask_ready[c]), .sldu_ring_o(ring_out[c]),
       .sldu_ring_valid_o(ring_valid[c]), .sldu_ring_ready_i(ring_ready[c]),
       .sldu_ring_i(ring_in[c]), .sldu_ring_valid_i(ring_in_valid[c]),
       .sldu_ring_ready_o(ring_in_ready[c]), .vfirst_idx_o(scalar[c]),
@@ -59,6 +93,8 @@ module sldu_tb;
   always_comb begin
     ring_in = packet_data; ring_in_valid = packet_valid; ring_ready = '0;
     grants = '0;
+    packet_valid_d = packet_valid & ~ring_in_ready;
+    packet_data_d = packet_data;
     // One registered packet per destination models the ring's pipeline cuts.
     for (int dst=0; dst<cluster_count; dst++) begin
       bit selected;
@@ -67,6 +103,8 @@ module sldu_tb;
         if (!selected && !packet_valid[dst] && ring_valid[src] &&
             ring_out[src].dst_cluster == dst && cycle%7 >= 3) begin
           ring_ready[src] = 1;
+          packet_valid_d[dst] = 1;
+          packet_data_d[dst] = ring_out[src];
           selected = 1;
         end
     end
@@ -80,13 +118,8 @@ module sldu_tb;
       cycle <= 0; completed <= '0; sync_q <= 0; running <= '0; input_valid <= '0; packet_valid <= '0; packet_data <= '0;
     end else begin
       cycle <= cycle+1;
-      for (int c=0; c<cluster_count; c++) begin
-        if (packet_valid[c] && ring_in_ready[c]) packet_valid[c] <= 0;
-        if (ring_valid[c] && ring_ready[c]) begin
-          packet_valid[ring_out[c].dst_cluster] <= 1;
-          packet_data[ring_out[c].dst_cluster] <= ring_out[c];
-        end
-      end
+      packet_valid <= packet_valid_d;
+      packet_data <= packet_data_d;
       sync_q <= sync;
       completed <= sync ? '0 : completed | red_done;
       for (int c=0; c<cluster_count; c++) begin
@@ -100,6 +133,101 @@ module sldu_tb;
       end
     end
   end
+
+  always @(posedge clk) begin
+    if (!rst_n) row_ack <= 0;
+    else if (row_phase == MaxClusters'((1<<cluster_count)-1)) row_ack <= 1;
+    else if (row_phase == '0) row_ack <= 0;
+
+    direct_cycle <= !rst_n || !direct_mode ? 0 : direct_cycle + 1;
+    write_final <= rst_n && direct_mode ? write_valid & grants : '0;
+    for (int c=0; c<MaxClusters; c++) begin
+      if (!rst_n || !direct_mode) begin
+        mask_row[c] <= 0;
+        for (int lane=0; lane<L; lane++) source_row[c][lane] <= 0;
+      end else begin
+        if (mask_ready[c]) mask_row[c] <= mask_row[c] + 1;
+        for (int lane=0; lane<L; lane++) begin
+          if (operand_ready[c][lane]) source_row[c][lane] <= source_row[c][lane] + 1;
+        end
+      end
+    end
+  end
+
+  task automatic run_direct(bit down);
+    int row[MaxClusters][L];
+    remote_data_t [MaxClusters-1:0] saved;
+    logic [MaxClusters-1:0] finished, held, participants;
+    int round_elements, vl, stride, restart;
+    row = '{default:'{default:0}};
+    finished = '0;
+    held = '0;
+    participants = MaxClusters'((1<<cluster_count)-1);
+    round_elements = L * cluster_count;
+    vl = 2 * round_elements + 3;
+    stride = down ? round_elements + 3 : 1;
+    restart = L + 1;
+    @(negedge clk);
+    direct_mode = 1;
+    active = cluster_count;
+    req = '0;
+    req.op = down ? VSLIDEDOWN : VSLIDEUP;
+    req.vfu = VFU_SlideUnit;
+    req.direct_slide = 1;
+    req.vtype.vsew = EW64;
+    req.vl_cluster = vlen_cluster_t'(vl);
+    req.slide_offset = vlen_cluster_t'(stride);
+    req.vstart = vlen_t'(restart);
+    req.vd = 8;
+    // Let the initial barrier wait for the last cluster to accept its request.
+    req_valid = participants >> 1;
+    repeat (4) @(negedge clk);
+    req_valid = participants & ~(participants >> 1);
+    @(negedge clk);
+    req_valid = '0;
+    for (int elapsed=0; elapsed<1500 && finished != participants; elapsed++) begin
+      @(posedge clk);
+      for (int c=0; c<cluster_count; c++) begin
+        if (held[c] && (!ring_valid[c] || ring_out[c] !== saved[c]))
+          $fatal(1, "Slide packet changed under backpressure C=%0d c=%0d", cluster_count, c);
+        if (resp[c].vinsn_done[0]) begin
+          if (finished[c]) $fatal(1, "Streaming slide completed twice C=%0d c=%0d", cluster_count, c);
+          finished[c] = 1;
+        end
+        for (int lane=0; lane<L; lane++) begin
+          if (write_valid[c][lane] && grants[c][lane]) begin
+            int index;
+            bit enable;
+            index = (row[c][lane] * cluster_count + c) * L + lane;
+            enable = index >= restart && index < vl && index % 3 != 1 &&
+                     (down || index >= stride);
+            if (write_addr[c][lane] != vaddr(req.vd, L) + row[c][lane] ||
+                write_be[c][lane] != {ELENB{enable}} ||
+                (enable && write_data[c][lane] != elen_t'(1 + index + (down ? stride : -stride))))
+              $fatal(1, "Slide C=%0d down=%0b element=%0d: address=%h BE=%h enabled=%b data=%h expected=%h",
+                     cluster_count, down, index, write_addr[c][lane], write_be[c][lane],
+                     enable, write_data[c][lane], elen_t'(1 + index + (down ? stride : -stride)));
+            row[c][lane]++;
+          end
+        end
+      end
+      held = ring_valid & ~ring_ready;
+      saved = ring_out;
+      @(negedge clk);
+    end
+    if (finished != participants)
+      $fatal(1, "Streaming slide timed out C=%0d down=%0b", cluster_count, down);
+    for (int c=0; c<cluster_count; c++) begin
+      if (mask_row[c] != (c == 0 ? 3 : 2))
+        $fatal(1, "Streaming slide mask beat count C=%0d c=%0d", cluster_count, c);
+      for (int lane=0; lane<L; lane++)
+        if (source_row[c][lane] != (down ? 4 : 3) || row[c][lane] != (c == 0 ? 3 : 2))
+          $fatal(1, "Streaming slide word count C=%0d c=%0d lane=%0d down=%0b",
+                 cluster_count, c, lane, down);
+    end
+    direct_mode = 0;
+    repeat (4) @(negedge clk);
+  endtask
 
   task automatic run_case(int participants, elen_t value);
     int finishes[MaxClusters], sends;
@@ -208,6 +336,9 @@ module sldu_tb;
       $display("PASS prefix broadcasts: C=%0d cases=%0d", cluster_count, 2*(cluster_count-1));
       run_iota_ring();
       $display("PASS iota ring: C=%0d carries=%0d", cluster_count, cluster_count);
+      run_direct(0);
+      run_direct(1);
+      $display("PASS streaming slides: C=%0d cases=2", cluster_count);
     end
     $display("SLDU REGRESSION PASS");
     $finish;
