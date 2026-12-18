@@ -27,6 +27,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     input  logic                   pe_req_valid_i,
     input  logic     [NrVInsn-1:0] pe_vinsn_running_i,
     output logic                   pe_req_ready_o,
+    output logic                   idle_o,
     output pe_resp_t               pe_resp_o,
     // Interface with the lanes
     input  elen_t    [NrLanes-1:0] sldu_operand_i,
@@ -48,6 +49,8 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     output logic     sldu_red_pending_o,
     output logic     sldu_red_completed_o,
     input  logic     sldu_completed_sync_i,
+    output logic     slide_phase_o,
+    input  logic     slide_phase_ack_i,
     // Interface with the Mask Unit
     input  strb_t    [NrLanes-1:0] mask_i,
     input  logic     [NrLanes-1:0] mask_valid_i,
@@ -121,8 +124,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
   pe_req_t vinsn_issue_q;
   logic vinsn_issue_valid_q;
-  vlen_t [VInsnQueueDepth-1:0] slidedown_words_d, slidedown_words_q;
-  vlen_t slidedown_words_issue_q;
 
   // Is the vector instruction queue full?
   logic vinsn_queue_full;
@@ -131,8 +132,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   // Do we have a vector instruction ready to be issued?
   `FF(vinsn_issue_q, vinsn_queue_d.vinsn[vinsn_queue_d.issue_pnt], '0)
   `FF(vinsn_issue_valid_q, vinsn_queue_d.issue_cnt != '0, 1'b0)
-  `FF(slidedown_words_q, slidedown_words_d, '0)
-  `FF(slidedown_words_issue_q, slidedown_words_d[vinsn_queue_d.issue_pnt], '0)
 
   // Do we have a vector instruction with results being committed?
   pe_req_t vinsn_commit;
@@ -295,160 +294,28 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     sldu_operand_ref = vinsn_issue_q.is_stride_np2 ? sldu_operand_ref_d : sldu_operand_ref_p2;
   end
 
-  // Counts how many sldu operands were received
-  vlen_t [NrLanes-1:0] sldu_operand_cnt_d, sldu_operand_cnt_q;
-  logic sldu_write_enabled;
+  logic direct_active, direct_start, direct_done;
+  vid_t direct_id;
+  logic [NrLanes-1:0] direct_operand_valid, direct_operand_ready;
+  logic [NrLanes-1:0] direct_result_valid;
+  vaddr_t direct_result_addr;
+  elen_t [NrLanes-1:0] direct_result;
+  strb_t [NrLanes-1:0] direct_result_be;
+  logic direct_mask_ready;
+  remote_data_t direct_packet;
+  logic direct_tx_valid, direct_rx_ready, direct_tx_ready;
 
-  // Retain the leading slideup word and the trailing slidedown words.
-  // Architectural writeback can leave some of their bytes undisturbed.
-  elen_t [1:0][NrLanes-1:0] sldu_operand_buf_d;
-  elen_t [1:0][NrLanes-1:0] sldu_operand_buf_q;
-
-  vlen_t slide_issue_words, slide_commit_words;
-  vlen_t slide_accept_vl, slidedown_lane_elements, slidedown_source_words;
-  vaddr_t slide_commit_base;
-  vlen_t slideup_issue_prefix, slideup_commit_prefix;
-  logic slide_commit_replay;
-  logic slidedown_replay_ready;
-
-  // In a masked sequence any word can contain a byte that the next step
-  // needs but that writeback leaves undisturbed. Keep those steps' complete
-  // results. An unmasked sequence only needs the boundary words above.
-  localparam int unsigned MaskedReplayWords = (8 * VLENB) / (NrLanes * ELENB) + 2;
-  elen_t masked_replay_q [NrLanes][MaskedReplayWords];
-  logic [NrLanes-1:0] slide_word_accepted;
-  vaddr_t [NrLanes-1:0] slide_word_index;
-
-  function automatic vlen_t slide_word_count(pe_req_t insn);
-    int unsigned bytes;
-    bytes = int'(insn.vl) << insn.vtype.vsew;
-    return vlen_t'((bytes + NrLanes * ELENB - 1) / (NrLanes * ELENB));
-  endfunction
-
-  assign slide_issue_words = slide_word_count(vinsn_issue_q);
-  assign slide_commit_words = slide_word_count(vinsn_commit);
-  assign slide_commit_replay = vinsn_commit_valid && !vinsn_commit.use_scalar_op &&
-                               (vinsn_commit.op inside {VSLIDEUP, VSLIDEDOWN});
-  assign slide_commit_base = vaddr_t'(vaddr(vinsn_commit.vd, NrLanes));
-  assign slideup_issue_prefix = vlen_t'(vinsn_issue_q.tot_slide >>
-    slide_word_shift(vinsn_issue_q.vtype.vsew, NrLanes, num_clusters_i));
-  assign slideup_commit_prefix = vlen_t'(vinsn_commit.tot_slide >>
-    slide_word_shift(vinsn_commit.vtype.vsew, NrLanes, num_clusters_i));
-  assign slide_accept_vl = pe_req_i.op == VSLIDEDOWN && !pe_req_i.use_scalar_op ?
-    slidedown_padded_vl(pe_req_i, NrLanes, num_clusters_i) : pe_req_i.vl;
-  assign slidedown_lane_elements = slidedown_lane_vl(pe_req_i, NrLanes, num_clusters_i);
-  assign slidedown_source_words = vlen_t'(
-    ((int'(slidedown_lane_elements) << pe_req_i.eew_vs2) + ELENB - 1) / ELENB);
-  assign slidedown_replay_ready = vinsn_issue_q.start_generic_slide ||
-    vinsn_issue_q.use_scalar_op || vinsn_queue_q.issue_pnt == vinsn_queue_q.commit_pnt;
-
-  for (genvar lane = 0; lane < NrLanes; lane++) begin : gen_slide_replay
-    assign slide_word_accepted[lane] = slide_commit_replay && sldu_write_enabled &&
-      result_queue_valid_q[result_queue_read_pnt_q][lane] && sldu_result_gnt_i[lane];
-    assign slide_word_index[lane] =
-      result_queue_q[result_queue_read_pnt_q][lane].addr - slide_commit_base;
-
-    // A replay keeps the lane request and its VRF dependency on the
-    // previous step. The dependency orders this write before that read.
-    always_ff @(posedge clk_i) begin
-      if (slide_word_accepted[lane] && !vinsn_commit.vm &&
-          slide_word_index[lane] < MaskedReplayWords)
-        masked_replay_q[lane][slide_word_index[lane]] <=
-          result_queue_q[result_queue_read_pnt_q][lane].wdata;
-    end
-  end
-
-  always_comb begin
-    sldu_operand_cnt_d = sldu_operand_cnt_q;
-    sldu_operand_buf_d = sldu_operand_buf_q;
-    for (int l = 0; l < NrLanes; l++) begin
-
-      unique case (vinsn_issue_q.op) 
-        VSLIDEDOWN: begin
-          if (!vinsn_issue_q.use_scalar_op &&
-              sldu_operand_cnt_q[l] >= slidedown_words_issue_q) begin
-            sldu_operand_d[l] = '0;
-            sldu_operand_valid_d[l] = vinsn_issue_valid_q && slidedown_replay_ready &&
-              sldu_operand_cnt_q[l] < slide_issue_words;
-            sldu_operand_ready_o[l] = 1'b0;
-          end else begin
-            sldu_operand_d[l] = sldu_operand_i[l];
-            sldu_operand_valid_d[l] = vinsn_issue_valid_q && slidedown_replay_ready &&
-              sldu_operand_cnt_q[l] < slide_issue_words && sldu_operand_queue_valid_i[l] &&
-              sldu_operand_target_fu_i[l] == ALU_SLDU;
-            sldu_operand_ready_o[l] = sldu_operand_ready_q[l] && sldu_operand_valid_d[l];
-          end
-
-          if (!vinsn_issue_q.start_generic_slide && !vinsn_issue_q.use_scalar_op) begin
-            if (sldu_operand_cnt_q[l] + 1 == slide_issue_words)
-              sldu_operand_d[l] = sldu_operand_buf_q[1][l];
-            else if (sldu_operand_cnt_q[l] + 2 == slide_issue_words)
-              sldu_operand_d[l] = sldu_operand_buf_q[0][l];
-          end
-
-          if (sldu_operand_ready_q[l] && sldu_operand_valid_d[l])
-            sldu_operand_cnt_d[l] = sldu_operand_cnt_q[l] + 1;
-        end
-        VSLIDEUP: begin
-          if (!vinsn_issue_q.use_scalar_op && sldu_operand_cnt_q[l] < slideup_issue_prefix) begin
-            sldu_operand_d[l] = '0;
-            sldu_operand_valid_d[l] = vinsn_issue_valid_q;
-            sldu_operand_ready_o[l] = 1'b0;
-          end else begin
-            sldu_operand_d[l] = sldu_operand_i[l];
-            sldu_operand_valid_d[l] = sldu_operand_queue_valid_i[l] &&
-              sldu_operand_target_fu_i[l] == ALU_SLDU;
-            sldu_operand_ready_o[l] = sldu_operand_ready_q[l] && sldu_operand_valid_d[l];
-          end
-
-          if (!vinsn_issue_q.use_scalar_op && !vinsn_issue_q.start_generic_slide &&
-              sldu_operand_cnt_q[l] == slideup_issue_prefix)
-            sldu_operand_d[l] = sldu_operand_buf_q[0][l];
-
-          if (sldu_operand_ready_q[l] && sldu_operand_valid_d[l])
-            sldu_operand_cnt_d[l] = sldu_operand_cnt_q[l] + 1;
-        end
-        default: begin
-          sldu_operand_d[l] = sldu_operand_i[l];
-          sldu_operand_valid_d[l] = (sldu_operand_queue_valid_i[l] && (sldu_operand_target_fu_i[l] == ALU_SLDU)) || (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu} && sldu_red_operand_valid_i[l]);
-          sldu_operand_ready_o[l] = sldu_operand_ready_q[l] & sldu_operand_valid_d[l];
-        end
-      endcase
-
-      // Capture each accepted boundary word using the commit owner's address.
-      // Counting lane grants independently would advance early when lanes stall.
-      if (vinsn_issue_valid_q && vinsn_issue_q.op inside {VSLIDEUP, VSLIDEDOWN} &&
-          !vinsn_issue_q.use_scalar_op && !vinsn_issue_q.start_generic_slide &&
-          !vinsn_issue_q.vm && sldu_operand_cnt_q[l] < MaskedReplayWords &&
-          (vinsn_issue_q.op != VSLIDEUP || sldu_operand_cnt_q[l] >= slideup_issue_prefix))
-        sldu_operand_d[l] = masked_replay_q[l][sldu_operand_cnt_q[l]];
-
-      if (slide_word_accepted[l]) begin
-        if (vinsn_commit.op == VSLIDEUP) begin
-          if (slide_word_index[l] == slideup_commit_prefix)
-            sldu_operand_buf_d[0][l] = result_queue_q[result_queue_read_pnt_q][l].wdata;
-        end else if (result_queue_q[result_queue_read_pnt_q][l].addr + 1 ==
-                     slide_commit_base + slide_commit_words) begin
-          sldu_operand_buf_d[1][l] = result_queue_q[result_queue_read_pnt_q][l].wdata;
-        end else if (result_queue_q[result_queue_read_pnt_q][l].addr + 2 ==
-                     slide_commit_base + slide_commit_words) begin
-          sldu_operand_buf_d[0][l] = result_queue_q[result_queue_read_pnt_q][l].wdata;
-        end
-      end
-
-    end
-    if (!vinsn_commit_valid || vinsn_queue_d.issue_pnt != vinsn_queue_q.issue_pnt)
-      sldu_operand_cnt_d = '0;
-  end
-
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      sldu_operand_cnt_q <= '0;
-      sldu_operand_buf_q <= '0;    
-    end else begin
-      sldu_operand_cnt_q <= sldu_operand_cnt_d;
-      sldu_operand_buf_q <= sldu_operand_buf_d;
-    end
+  for (genvar lane = 0; lane < NrLanes; lane++) begin : gen_direct_operands
+    assign direct_operand_valid[lane] = sldu_operand_queue_valid_i[lane] &&
+                                       sldu_operand_target_fu_i[lane] == ALU_SLDU;
+    assign sldu_operand_d[lane] = sldu_operand_i[lane];
+    // Only the issue owner can consume an operand. In particular, the
+    // legacy spill must stay empty while a direct slide is being accepted.
+    assign sldu_operand_valid_d[lane] = !direct_active && vinsn_issue_valid_q &&
+      (vinsn_issue_q.vfu == VFU_SlideUnit ? direct_operand_valid[lane] :
+       sldu_red_operand_valid_i[lane]);
+    assign sldu_operand_ready_o[lane] = direct_active ? direct_operand_ready[lane] :
+                                       sldu_operand_ready_q[lane] && sldu_operand_valid_d[lane];
   end
 
   assign sldu_operand_target_fu_d = sldu_operand_target_fu_i;
@@ -492,7 +359,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
 
   // Don't upset the masku with a spurious ready
-  assign mask_ready_o = mask_ready_q[0] & mask_valid_i[0] & ~vinsn_issue_q.vm & vinsn_issue_valid_q & !(vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu});
+  assign mask_ready_o = direct_active ? direct_mask_ready : mask_ready_q[0] & mask_valid_i[0] & ~vinsn_issue_q.vm & vinsn_issue_valid_q & !(vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu});
 
   ///////////////////
   //  NP2 Support  //
@@ -625,13 +492,8 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   logic   [idx_width(NrLanes*StrbWidth):0] out_pnt_d, out_pnt_q;
   vaddr_t                                  vrf_pnt_d, vrf_pnt_q;
 
-  // Slidedown computes additional words for the ring and replay. Only words
-  // that intersect the architectural VL have a corresponding mask beat.
   assign slide_word_needs_mask = !vinsn_issue_q.vm &&
-    (vinsn_issue_q.op inside {VSLIDEUP, VSLIDEDOWN}) &&
-    (vinsn_issue_q.op != VSLIDEDOWN || vinsn_issue_q.use_scalar_op ||
-     int'(vrf_pnt_q) * NrLanes * ELENB <
-       (int'(vinsn_issue_q.vl_org) << vinsn_issue_q.vtype.vsew));
+    (vinsn_issue_q.op inside {VSLIDEUP, VSLIDEDOWN});
 
   // Remaining bytes of the current instruction in the issue phase
   vlen_t issue_cnt_d, issue_cnt_q;
@@ -658,6 +520,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   num_cluster_t broadcast_cnt_d, broadcast_cnt_q;
   num_cluster_t send_broadcast_d, send_broadcast_q;
   logic broadcast_completed_d, broadcast_completed_q;
+  logic sldu_write_enabled;
   logic broadcasting_d, broadcasting_q;                                   // Indicates that reduction is finished and broadcasting can run
   assign sldu_write_enabled = !broadcasting_q && !broadcast_valid_q;
   elen_t final_result_red_d, final_result_red_q;                          // Final result of the reduction needed for broadcasting     
@@ -673,13 +536,14 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   id_lane_t dst_lane;
   
   assign fifo_ring_inp = sldu_ring_i.data;
-  assign fifo_ring_valid_inp = sldu_ring_valid_i && !sldu_ring_i.is_iota;
+  assign fifo_ring_valid_inp = sldu_ring_valid_i && !sldu_ring_i.is_iota && !direct_active;
   assign iota_rx_o = vlen_cluster_t'(sldu_ring_i.data);
   assign iota_rx_valid_o = sldu_ring_valid_i && sldu_ring_i.is_iota;
-  assign sldu_ring_ready_o = sldu_ring_i.is_iota ? iota_rx_ready_i : fifo_ring_ready_out;
+  assign sldu_ring_ready_o = sldu_ring_i.is_iota ? iota_rx_ready_i :
+                             direct_active ? direct_rx_ready : fifo_ring_ready_out;
 
   remote_data_t slide_packet, iota_packet;
-  logic slide_tx_stalled_q, select_iota_tx;
+  logic slide_tx_stalled_q, select_iota_tx, slide_tx_valid;
   assign slide_packet = '{data: fifo_ring_out, src_cluster: cluster_id_i,
     dst_cluster: dst_cluster, dst_lane: dst_lane, src_lane: src_lane, is_iota: 1'b0};
   assign iota_packet = '{data: elen_t'(iota_tx_i.count), src_cluster: cluster_id_i,
@@ -688,11 +552,56 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   // Keep an already offered slide or reduction packet selected through a stall.
   // MASKU likewise holds an offered carry until the ring accepts it.
   assign select_iota_tx = iota_tx_valid_i && !slide_tx_stalled_q;
-  assign sldu_ring_o = select_iota_tx ? iota_packet : slide_packet;
-  assign sldu_ring_valid_o = select_iota_tx || fifo_ring_valid_out;
+  assign slide_tx_valid = direct_active ? direct_tx_valid : fifo_ring_valid_out;
+  assign sldu_ring_o = select_iota_tx ? iota_packet : direct_active ? direct_packet : slide_packet;
+  assign sldu_ring_valid_o = select_iota_tx || slide_tx_valid;
   assign iota_tx_ready_o = select_iota_tx && sldu_ring_ready_i;
-  assign fifo_ring_ready_inp = !select_iota_tx && sldu_ring_ready_i;
-  `FF(slide_tx_stalled_q, !select_iota_tx && fifo_ring_valid_out && !sldu_ring_ready_i, 1'b0)
+  assign fifo_ring_ready_inp = !direct_active && !select_iota_tx && sldu_ring_ready_i;
+  assign direct_tx_ready = direct_active && !select_iota_tx && sldu_ring_ready_i;
+  `FF(slide_tx_stalled_q, !select_iota_tx && slide_tx_valid && !sldu_ring_ready_i, 1'b0)
+
+  // The sequencer uses idle to order streaming slides with the legacy ring
+  // operations. Legacy acceptance still uses queue capacity.
+  assign idle_o = !direct_active && !vinsn_issue_valid_q && !vinsn_ring_valid &&
+                  !vinsn_commit_valid && !broadcasting_q && broadcast_cnt_q == 0;
+  assign pe_req_ready_o = pe_req_i.direct_slide ? idle_o : !direct_active && !vinsn_queue_full;
+  assign direct_start = pe_req_ready_o && pe_req_valid_i && pe_req_i.direct_slide &&
+                        !vinsn_running_q[pe_req_i.id];
+
+  sldu_direct #(
+    .NrLanes(NrLanes),
+    .vaddr_t(vaddr_t)
+    ) i_direct (
+    .clk_i(clk_i),
+    .rst_ni(rst_ni),
+    .cluster_id_i(cluster_id_i),
+    .num_clusters_i(num_clusters_i),
+    .req_i(pe_req_i),
+    .start_i(direct_start),
+    .active_o(direct_active), 
+    .done_o(direct_done), 
+    .id_o(direct_id),
+    .phase_o(slide_phase_o), 
+    .phase_ack_i(slide_phase_ack_i),
+    .operand_i(sldu_operand_i), 
+    .operand_valid_i(direct_operand_valid),
+    .operand_ready_o(direct_operand_ready),
+    .tx_o(direct_packet), 
+    .tx_valid_o(direct_tx_valid), 
+    .tx_ready_i(direct_tx_ready),
+    .rx_i(sldu_ring_i), 
+    .rx_valid_i(sldu_ring_valid_i && !sldu_ring_i.is_iota),
+    .rx_ready_o(direct_rx_ready), 
+    .mask_i(mask_i),
+    .mask_valid_i(mask_valid_i),
+    .mask_ready_o(direct_mask_ready),
+    .result_valid_o(direct_result_valid), 
+    .result_addr_o(direct_result_addr),
+    .result_o(direct_result), 
+    .result_be_o(direct_result_be),
+    .result_ready_i(sldu_result_gnt_i), 
+    .result_written_i(sldu_result_final_gnt_i)
+  );
 
   assign vfirst_idx_o = final_result_red_q;
   assign broadcast_valid_o = pe_req_i.broadcast ? broadcasting_q : 1'b0;
@@ -800,7 +709,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   always_comb begin: p_sldu
     // Maintain state
     vinsn_queue_d = vinsn_queue_q;
-    slidedown_words_d = slidedown_words_q;
     issue_cnt_d   = issue_cnt_q;
     ring_cnt_d    = ring_cnt_q;
     commit_cnt_d  = commit_cnt_q;
@@ -845,9 +753,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     slide_np2_buf_valid_d = slide_np2_buf_valid_q;
 
     red_stride_cnt_d_wide = {red_stride_cnt_q, red_stride_cnt_q[idx_width(NrLanes)-1]};
-
-    // Inform the main sequencer if we are idle
-    pe_req_ready_o = !vinsn_queue_full;
 
     // Slide Unit DP
     sld_op_src  = sldu_operand;
@@ -1501,10 +1406,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         sldu_result_wdata_o[lane] = result_queue_q[result_queue_read_pnt_q][lane].wdata;
 
         sldu_result_be_o[lane] = result_queue_q[result_queue_read_pnt_q][lane].be;
-        if (!vinsn_commit.use_scalar_op && vinsn_commit.op inside {VSLIDEUP, VSLIDEDOWN})
-          sldu_result_be_o[lane] &= slide_destination_bytes(
-            vinsn_commit, int'(sldu_result_addr_o[lane]), cluster_id_i, lane
-          );
       end else begin
         sldu_result_req_o[lane]   = '0;
         sldu_result_addr_o[lane]  = '0;
@@ -1896,7 +1797,8 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     //  Accept new instruction  //
     //////////////////////////////
 
-    if (!vinsn_queue_full && pe_req_valid_i && !vinsn_running_q[pe_req_i.id] &&
+    if (!direct_active && !pe_req_i.direct_slide && !vinsn_queue_full &&
+        pe_req_valid_i && !vinsn_running_q[pe_req_i.id] &&
       (pe_req_i.vfu == VFU_SlideUnit || pe_req_i.op inside {[VREDSUM:VWREDSUM], [VFREDUSUM:VFWREDOSUM]})) begin
       
       // For slide instruction it must be ensured that they only start when all participating clusters are ready to execute the slide instruction
@@ -1907,13 +1809,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       end
 
       vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt] = pe_req_i;
-      if (!pe_req_i.use_scalar_op && pe_req_i.op == VSLIDEDOWN) begin
-        slidedown_words_d[vinsn_queue_q.accept_pnt] = slidedown_source_words;
-        vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt].vl_org = pe_req_i.vl;
-        vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt].vl_cluster =
-          vlen_cluster_t'(slide_accept_vl) << num_clusters_i;
-        vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt].vl = slide_accept_vl;
-      end
       vinsn_running_d[pe_req_i.id]                  = 1'b1;
 
 
@@ -1929,7 +1824,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         automatic elen_t stride = vinsn_queue_d.vinsn[vinsn_queue_q.commit_pnt].stride;
         automatic logic [$clog2(MAXVL/8):0] cluster_strides = stride >> ($clog2(NrLanes * 8) + num_clusters_i);
         commit_cnt_d = pe_req_i.op inside {VSLIDEUP, VSLIDEDOWN}
-                    ? slide_accept_vl << int'(pe_req_i.vtype.vsew)
+                    ? pe_req_i.vl << int'(pe_req_i.vtype.vsew)
                     : (NrLanes * ($clog2(NrLanes))) << EW64;
 
         // Add packets for inter cluster reduction
@@ -1955,7 +1850,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         ring_data_prev_valid_d = '0;
 
         ring_cnt_d = pe_req_i.op inside {VSLIDEUP, VSLIDEDOWN}
-                   ? slide_accept_vl << int'(pe_req_i.vtype.vsew)
+                   ? pe_req_i.vl << int'(pe_req_i.vtype.vsew)
                    : (NrLanes * ($clog2(NrLanes))) << EW64;
         n_ring_in_d = slide_ring_packets_in(ring_vinsn, cluster_id_i);
 
@@ -1984,37 +1879,22 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       vinsn_queue_d.commit_cnt += 1;
     end
 
+    if (direct_start)
+      vinsn_running_d[pe_req_i.id] = 1'b1;
+    
+    if (direct_done)
+      pe_resp.vinsn_done[direct_id] = 1'b1;
+    
+    if (direct_active) begin
+      sldu_result_req_o = direct_result_valid;
+      sldu_result_addr_o = {NrLanes{direct_result_addr}};
+      sldu_result_id_o = {NrLanes{direct_id}};
+      sldu_result_wdata_o = direct_result;
+      sldu_result_be_o = direct_result_be;
+    end
   end: p_sldu
 
   //// Helper functions for handling ring data and slide operations ////
-
-  // The result address identifies its word independently of the positions of
-  // the issue and ring stages. Undo the VRF byte shuffle before checking the
-  // architectural element bounds. Mask bytes are applied by the caller.
-  function automatic logic [ELENB-1:0] slide_destination_bytes(
-    input pe_req_t insn,
-    input int unsigned address,
-    input id_cluster_t cluster_id,
-    input int unsigned lane
-  );
-    int unsigned word;
-    int unsigned local_vl;
-    int unsigned logical_byte;
-    int unsigned local_element;
-    int unsigned global_element;
-
-    word = address - int'(vaddr(insn.vd, NrLanes));
-    local_vl = insn.op == VSLIDEDOWN ? insn.vl_org : insn.vl;
-    for (int unsigned b = 0; b < ELENB; b++) begin
-      logical_byte = word * ELENB * NrLanes +
-        deshuffle_index(vlen_t'(lane * ELENB + b), NrLanes, insn.vtype.vsew);
-      local_element = logical_byte >> insn.vtype.vsew;
-      global_element = (((local_element / NrLanes) << num_clusters_i) + int'(cluster_id)) * NrLanes +
-        (local_element % NrLanes);
-      slide_destination_bytes[b] = local_element < local_vl &&
-        (insn.op != VSLIDEUP || global_element >= insn.tot_slide);
-    end
-  endfunction
 
   function automatic vlen_t vslideup_ring_packets_out(
     input pe_req_t insn,

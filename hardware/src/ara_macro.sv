@@ -63,6 +63,8 @@ module ara_macro import ara_pkg::*; import rvv_pkg::*; #(
     output logic                 sldu_completed_o,
     output logic                 sldu_pending_o,
     input  logic                 sldu_completed_sync_i,
+    output logic                 slide_phase_o,
+    input  logic                 slide_phase_ack_i,
 
     // Ring
     input remote_data_t  ring_data_r_i,
@@ -295,9 +297,11 @@ module ara_macro import ara_pkg::*; import rvv_pkg::*; #(
     .idx_completed_o     (idx_completed_o    ),
     .idx_completed_sync_i(idx_completed_sync_i),
 
-    .sldu_completed_o     (sldu_completed_o      ),
-    .sldu_pending_o       (sldu_pending_o        ),
-    .sldu_completed_sync_i(sldu_completed_sync_i ),
+    .sldu_completed_o     (sldu_completed_o     ),
+    .sldu_pending_o       (sldu_pending_o       ),
+    .sldu_completed_sync_i(sldu_completed_sync_i),
+    .slide_phase_o        (slide_phase_o        ),
+    .slide_phase_ack_i    (slide_phase_ack_i    ),
     
     // To Ring Routers
     .ring_data_o         (sldu_o             ), 

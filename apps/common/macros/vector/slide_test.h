@@ -11,6 +11,7 @@
 #include <string.h>
 
 #define SLIDE_BYTES (2 * NR_CLUSTERS * VLEN / 8)
+#define SLIDE_GROUP_BYTES (4 * SLIDE_BYTES)
 #define SLIDE_BUFFER TEST_BUFFER
 
 typedef union {
@@ -22,12 +23,14 @@ typedef union {
 
 static slide_data_t slide_source SLIDE_BUFFER;
 static slide_data_t slide_result[2] SLIDE_BUFFER;
-static uint8_t slide_mask[(SLIDE_BYTES + 7) / 8] SLIDE_BUFFER;
+static uint8_t slide_mask[SLIDE_GROUP_BYTES / 8] SLIDE_BUFFER;
+static uint8_t slide_group[SLIDE_GROUP_BYTES] SLIDE_BUFFER;
 static unsigned slide_case_count;
 
 enum slide_form {
   SLIDE_VX,
   SLIDE_VX_MASKED,
+  SLIDE_VX_VLE_MASK,
   SLIDE_VI,
   SLIDE_VI_MASKED,
   SLIDE_VX_PAIR,
@@ -126,6 +129,7 @@ static void slide_execute(uint64_t offset, enum slide_form form) {
                    "r"(offset), "r"(offset + 1) : "memory");
       break;
     case SLIDE_VX_MASKED:
+    case SLIDE_VX_VLE_MASK:
       asm volatile(SLIDE_OP ".vx v4, v2, %0, v0.t" :: "r"(offset) : "memory");
       break;
     case SLIDE_VX:
@@ -144,7 +148,8 @@ static void slide_check(unsigned sew, size_t vlmax, size_t vl, uint64_t offset,
   ++slide_case_count;
   const uint64_t element_mask = UINT64_MAX >> (64 - sew);
   const size_t check_vl = vl + 3 < vlmax ? vl + 3 : vlmax;
-  const bool masked = form == SLIDE_VI_MASKED || form == SLIDE_VX_MASKED;
+  const bool masked = form == SLIDE_VI_MASKED || form == SLIDE_VX_MASKED ||
+                      form == SLIDE_VX_VLE_MASK;
   const bool immediate = form == SLIDE_VI || form == SLIDE_VI_MASKED;
   const bool pair = form == SLIDE_VX_PAIR;
   size_t source_vl = vl;
@@ -164,12 +169,16 @@ static void slide_check(unsigned sew, size_t vlmax, size_t vl, uint64_t offset,
   slide_load(sew);
   slide_set_vl(check_vl, sew);
   asm volatile("vmv.v.x v4, %0\n\tvmv.v.x v6, %1" :: "r"(0x6d), "r"(0xa7) : "memory");
+  if (form == SLIDE_VX_VLE_MASK) {
+    VSET((vl + 7) / 8, e8, m1, tu, mu);
+    asm volatile("vle8.v v0, (%0)" :: "r"(slide_mask) : "memory");
+  }
   if (slide_set_vl(vl, sew) != vl) {
     printf("Unexpected VL for slide test\n");
     ++num_failed;
     return;
   }
-  if (masked)
+  if (masked && form != SLIDE_VX_VLE_MASK)
     asm volatile("vlm.v v0, (%0)" :: "r"(slide_mask) : "memory");
   slide_execute(offset, form);
   slide_set_vl(check_vl, sew);
@@ -197,6 +206,81 @@ static void slide_check(unsigned sew, size_t vlmax, size_t vl, uint64_t offset,
       }
     }
   }
+}
+
+static void test_slide_mask_layout(void) {
+  const size_t vlmax = slide_set_vl(SLIDE_BYTES, 32);
+  const unsigned before = slide_case_count;
+  // Exercise a zero-local-VL cluster and a partial tail after two cluster rounds.
+  slide_check(32, vlmax, NR_LANES - 1, 1, SLIDE_VX_VLE_MASK);
+  slide_check(32, vlmax, 2 * NR_LANES * NR_CLUSTERS + 1, 3, SLIDE_VX_VLE_MASK);
+  printf("Slide mask layout checks completed (%u cases)\n", slide_case_count - before);
+}
+
+static uint8_t slide_group_value(size_t index) {
+  return 0x80 | ((index ^ (index >> 7) ^ (index >> 11)) & 0x7f);
+}
+
+static void test_slide_streaming(void) {
+  const size_t round = NR_LANES * NR_CLUSTERS;
+  const size_t offset = 8 * round + 3;
+  const size_t start = round + 2;
+  const size_t vlmax = test_set_vl(SLIDE_GROUP_BYTES, 8, 8);
+  const size_t vl = vlmax - 3;
+  if (vlmax != SLIDE_GROUP_BYTES) {
+    printf("Unexpected VLMAX for masked m8 slide: %lu\n", (unsigned long)vlmax);
+    ++num_failed;
+    return;
+  }
+
+  for (size_t i = 0; i < vlmax; ++i)
+    slide_group[i] = slide_group_value(i);
+  for (size_t byte = 0; byte < (vl + 7) / 8; ++byte)
+    slide_mask[byte] = 0xa5 ^ (byte & 0x1f);
+
+  asm volatile("vle8.v v8, (%0)" :: "r"(slide_group) : "memory");
+  if (SLIDE_UP)
+    asm volatile("vmv.v.x v16, %0" :: "r"(0x6d) : "memory");
+  test_set_vl(vl, 8, 8);
+  asm volatile("vlm.v v0, (%0)" :: "r"(slide_mask) : "memory");
+  if (SLIDE_UP) {
+    asm volatile("csrw vstart, %0\n\tvslideup.vx v16, v8, %1, v0.t" ::
+                 "r"(start), "r"(offset) : "memory");
+  } else {
+    asm volatile("csrw vstart, %0\n\tvslidedown.vx v8, v8, %1, v0.t" ::
+                 "r"(start), "r"(offset) : "memory");
+  }
+  size_t restart;
+  asm volatile("csrr %0, vstart" : "=r"(restart));
+  if (restart != 0) {
+    printf("Masked m8 slide left vstart=%lu\n", (unsigned long)restart);
+    ++num_failed;
+    return;
+  }
+  test_set_vl(vlmax, 8, 8);
+  if (SLIDE_UP)
+    asm volatile("vse8.v v16, (%0)" :: "r"(slide_group) : "memory");
+  else
+    asm volatile("vse8.v v8, (%0)" :: "r"(slide_group) : "memory");
+
+  for (size_t i = 0; i < vlmax; ++i) {
+    const bool write = i >= start && i < vl && (slide_mask[i / 8] & (1u << (i % 8)));
+    uint8_t expected;
+    if (SLIDE_UP)
+      expected = write && i >= offset ? slide_group_value(i - offset) : 0x6d;
+    else if (write)
+      expected = i + offset < vlmax ? slide_group_value(i + offset) : 0;
+    else
+      expected = slide_group_value(i);
+
+    if (slide_group[i] != expected) {
+      printf("Masked m8 slide element %lu: expected 0x%x, got 0x%x\n",
+             (unsigned long)i, (unsigned)expected, (unsigned)slide_group[i]);
+      ++num_failed;
+      return;
+    }
+  }
+  printf("Slide streaming checks completed (%lu elements)\n", (unsigned long)vlmax);
 }
 
 static void test_slide_boundaries(void) {
@@ -279,8 +363,11 @@ static void test_slide_boundaries(void) {
     slide_check(sew, vlmax, vlmax, 1, SLIDE_VX);
   }
   printf("Slide boundary checks completed (%u cases)\n", slide_case_count);
+  test_slide_mask_layout();
+  test_slide_streaming();
 }
 
 #undef SLIDE_BUFFER
+#undef SLIDE_GROUP_BYTES
 #undef SLIDE_BYTES
 #endif

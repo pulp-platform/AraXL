@@ -125,14 +125,6 @@ endfunction
     endcase
   endfunction : prev_prev_ew
 
-  /////////////////////
-  //  Generic Slide  //
-  /////////////////////
-
-  // Counts the number of slide-by-1 operations to be issued when using generic slide
-  elen_t slide1_cnt_d;  
-  elen_t slide1_cnt_q;
-
   //////////////////////////////
   // Vector mask instructions //
   //////////////////////////////
@@ -172,12 +164,10 @@ endfunction
       ara_req_o         <= '0;
       ara_req_valid_o   <= 1'b0;
       ara_req_valid_q   <= 1'b0;
-      slide1_cnt_q      <= 0;
       mask_instr_cnt_q  <= 0;
       vector_move_issued_q <= 1'b0;
     end else begin
 
-      slide1_cnt_q        <= slide1_cnt_d;
       mask_instr_cnt_q    <= mask_instr_cnt_d;
       vector_move_issued_q <= vector_move_issued_d;
 
@@ -286,7 +276,7 @@ endfunction
   // Is this an in-lane operation?
   logic in_lane_op;
   // If the vslideup offset is greater than vl_q, the vslideup has no effects
-  logic null_vslideup;
+  logic slide_noop;
   // In case of a generic slidedown all clusters need to participate
   logic all_participate;
   // In case vl is below one configured cluster round and only up to the lower 4 bits of a byte are stored
@@ -325,8 +315,8 @@ endfunction
   logic illegal_insn;
   elen_t vfmvfs_result;
   rvv_instruction_t slide_insn;
-  elen_t slide_offset, slide_steps;
-  int unsigned slide_vlmax_m1, slide_vlmax;
+  elen_t slide_offset;
+  vlen_cluster_t slide_vlmax;
   
   vlen_cluster_t total_lanes;
   assign total_lanes = vlen_cluster_t'(NrLanes) << num_clusters_i;
@@ -334,9 +324,8 @@ endfunction
   // Some signals for slide instructions
   assign slide_insn = rvv_instruction_t'(acc_req_i.insn.instr);
   assign slide_offset = slide_insn.varith_type.func3 == OPIVI ? elen_t'(slide_insn.varith_type.rs1) : acc_req_i.rs1;
-  assign slide_steps = slide_offset & ((elen_t'(1) << slide_word_shift(vtype_q.vsew, NrLanes, num_clusters_i)) - 1);
-  assign slide_vlmax_m1 = (VLENB << num_clusters_i) >> vtype_q.vsew;
-  assign slide_vlmax = vtype_q.vlmul[2] ? slide_vlmax_m1 >> (8 - int'(vtype_q.vlmul)) : slide_vlmax_m1 << int'(vtype_q.vlmul);
+
+  assign slide_vlmax = vlen_cluster_t'(slide_local_vlmax(vtype_q)) << num_clusters_i;
 
   always_comb begin: p_decoder
     // Default values
@@ -373,7 +362,7 @@ endfunction
     skip_lmul_checks     = 1'b0;
     skip_vs1_lmul_checks = 1'b0;
 
-    null_vslideup = 1'b0;
+    slide_noop = 1'b0;
     all_participate = 1'b0;
 
     is_decoding = 1'b0;
@@ -390,16 +379,10 @@ endfunction
       default       : '0
     };
 
-    slide1_cnt_d     = slide1_cnt_q;
     mask_instr_cnt_d = mask_instr_cnt_q;
     vector_move_issued_d = vector_move_issued_q;
     whole_move_dest_written = '0;
     whole_move_reg_elems = '0;
-
-    // Decrease counter of slide-by-1 instructions to be issued to achieve generic slide
-    if (slide1_cnt_q != 0 && ara_req_valid_q && ara_req_ready_i) begin
-      slide1_cnt_d           = slide1_cnt_q - 1; 
-    end
 
     // fflags
     for (int lane = 0; lane < NrLanes; lane++) acc_resp_o.fflags |= fflags_ex_i[lane];
@@ -988,7 +971,6 @@ endfunction
                 // These generate a request to Ara's backend
                 ara_req_d.scalar_op     = acc_req_i.rs1;
                 ara_req_d.use_scalar_op = 1'b1;
-                ara_req_d.start_generic_slide = 1'b0;
                 ara_req_d.vs2           = insn.varith_type.rs2;
                 ara_req_d.use_vs2       = 1'b1;
                 ara_req_d.vd            = insn.varith_type.rd;
@@ -1187,7 +1169,6 @@ endfunction
                 // (vrgather, shifts, clips, slides) should do overwrite this.
                 ara_req_d.scalar_op     = {{ELEN{insn.varith_type.rs1[19]}}, insn.varith_type.rs1};
                 ara_req_d.use_scalar_op = 1'b1;
-                ara_req_d.start_generic_slide = 1'b0;
                 ara_req_d.vs2           = insn.varith_type.rs2;
                 ara_req_d.use_vs2       = 1'b1;
                 ara_req_d.vd            = insn.varith_type.rd;
@@ -1993,7 +1974,6 @@ endfunction
                 // These generate a request to Ara's backend
                 ara_req_d.scalar_op     = acc_req_i.rs1;
                 ara_req_d.use_scalar_op = 1'b1;
-                ara_req_d.start_generic_slide = 1'b0;
                 ara_req_d.vs2           = insn.varith_type.rs2;
                 ara_req_d.use_vs2       = 1'b1;
                 ara_req_d.vd            = insn.varith_type.rd;
@@ -2017,7 +1997,7 @@ endfunction
                     ara_req_d.scale_vl = 1'b1;
                     // If stride > vl, the vslideup has no effects
                     if (|ara_req_d.stride[$bits(ara_req_d.stride)-1:$bits(vl_cluster_q)] ||
-                      (vlen_t'(ara_req_d.stride) >= vl_cluster_q)) null_vslideup = 1'b1;
+                      (vlen_t'(ara_req_d.stride) >= vl_cluster_q)) slide_noop = 1'b1;
                   end
                   6'b001111: begin // vslide1down
                     ara_req_d.op      = ara_pkg::VSLIDEDOWN;
@@ -2655,7 +2635,6 @@ endfunction
                   // These generate a request to Ara's backend
                   ara_req_d.scalar_op     = acc_req_i.rs1;
                   ara_req_d.use_scalar_op = 1'b1;
-                  ara_req_d.start_generic_slide = 1'b0;
                   ara_req_d.vs2           = insn.varith_type.rs2;
                   ara_req_d.use_vs2       = 1'b1;
                   ara_req_d.vd            = insn.varith_type.rd;
@@ -2691,7 +2670,7 @@ endfunction
                     ara_req_d.scale_vl = 1'b1;
                     // If stride > vl, the vslideup has no effects
                     if (|ara_req_d.stride[$bits(ara_req_d.stride)-1:$bits(vl_cluster_q)] ||
-                      (vlen_t'(ara_req_d.stride) >= vl_cluster_q)) null_vslideup = 1'b1;
+                      (vlen_t'(ara_req_d.stride) >= vl_cluster_q)) slide_noop = 1'b1;
                     end
                     6'b001111: begin // vfslide1down
                       ara_req_d.op     = ara_pkg::VSLIDEDOWN;
@@ -3536,41 +3515,19 @@ endfunction
 
       if (is_decoding && !illegal_insn && !ara_req_d.use_scalar_op &&
           ara_req_d.op inside {VSLIDEUP, VSLIDEDOWN}) begin
-        ara_req_d.scalar_op = '0;
-        // An offset of zero copies the source. Slidedown past VLMAX fills
-        // active elements with zeros. Both use the ALU's masked writeback.
-        if (slide_offset == 0 ||
-            (ara_req_d.op == VSLIDEDOWN && slide_offset >= elen_t'(slide_vlmax))) begin
-          ara_req_d.op            = slide_offset == 0 ? VADD : VAND;
-          ara_req_d.use_scalar_op = 1'b1;
-          ara_req_d.is_stride_np2 = 1'b0;
-        end else begin
-          ara_req_d.scale_vl      = 1'b1;
-          ara_req_d.stride        = elen_t'(slide_steps != 0);
-          ara_req_d.tot_slide     = slide_offset;
-          all_participate         = ara_req_d.op == VSLIDEDOWN;
-
-          if (ara_req_d.op == VSLIDEUP) begin
-            null_vslideup       = slide_offset >= elen_t'(vl_cluster_q);
-          end
-
-          if (slide1_cnt_q == 1) begin
-            ara_req_valid_d = 1'b0;
-          end else if (slide_steps >= 2) begin
-            acc_resp_o.req_ready  = 1'b0;
-            acc_resp_o.resp_valid = 1'b0;
-          end
-
-          if (slide1_cnt_q == 0) begin
-            if (!null_vslideup) begin
-              if (slide_steps >= 2 && (all_participate || ara_req_d.vl != 0))
-                slide1_cnt_d = slide_steps;
-              ara_req_d.start_generic_slide = 1'b1;
-            end
-          end else begin
-            ara_req_d.vs2 = ara_req_d.vd;
-          end
-        end
+        // Every cluster supplies source words, including clusters with no
+        // active destination elements. Only destinations with nonzero VL
+        // request predicate bits.
+        all_participate         = 1'b1;
+        slide_noop              = vstart_q >= vl_cluster_q ||
+                                  (ara_req_d.op == VSLIDEUP && slide_offset >= elen_t'(vl_cluster_q));
+        ara_req_d.direct_slide  = 1'b1;
+        ara_req_d.stride        = '0;
+        ara_req_d.slide_offset  = slide_offset >= elen_t'(slide_vlmax) ?
+                                  slide_vlmax : vlen_cluster_t'(slide_offset);
+        ara_req_d.scale_vl      = 1'b1;
+        ara_req_d.vstart        = cluster_local_vl(vlen_cluster_t'(vstart_q), NrLanes,
+                                                  num_clusters_i, cluster_id_i);
       end
 
       // Check that we have fixed-point support if requested
@@ -3646,8 +3603,7 @@ endfunction
         end
       end
 
-      // For masking instructions - VCPOP, VFIRST, etc. we need the register operand as well as 
-      // the mask register to be in EW8_MASK layout
+      // Layout conversions use the register tag, including packed mask distribution.
       if (is_decoding && (vl_cluster_q != 0 || ara_req_d.op inside {VMVNR, VMVXS, VFMVFS}) &&
           !ara_req_d.is_mask_instr &&
           !acc_resp_o.error && !illegal_insn) begin
@@ -3721,7 +3677,16 @@ endfunction
           end
         end else if (!(ara_req_d.op inside {[VMANDNOT:VMXNOR], VFIRST}) &&
                      !ara_req_d.use_eew1) begin
-          if (ara_req_d.use_vs1 && (eew_q[ara_req_d.vs1] == EW8_MASK)) begin
+          if (ara_req_d.op inside {VSLIDEUP, VSLIDEDOWN} &&
+              !ara_req_d.vm && !slide_noop && vstart_q < vl_cluster_q &&
+              ara_req_d.vs2 != VMASK && ara_req_d.vd != VMASK &&
+              eew_valid_q[VMASK] && eew_q[VMASK] != EW8_MASK) begin
+            // Convert the predicate across all clusters. A slide that also uses
+            // v0 as data needs both layouts at once and keeps its existing path.
+            need_layout = 1'b1;
+            layout_reg = VMASK;
+            layout_eew = EW8_MASK;
+          end else if (ara_req_d.use_vs1 && (eew_q[ara_req_d.vs1] == EW8_MASK)) begin
             need_layout = 1'b1;
             layout_reg = ara_req_d.vs1;
             // A store needs the data distributed for its memory element width.
@@ -3829,10 +3794,16 @@ endfunction
       end
     end
 
+    // Keep the architectural mask bit through layout conversion. Empty
+    // local destinations participate in the slide but have no mask operand.
+    if (ara_req_d.direct_slide && ara_req_d.vl == 0) begin
+      ara_req_d.vm = 1'b1;
+    end
+
     // Any valid non-config instruction is a NOP if vl == 0, with some exceptions,
     // e.g. whole vector memory operations / whole vector register move
     if (is_decoding && !(ara_req_d.op inside {VIOTA, VID, VMVNR}) &&
-      ((vl_q == '0 && !all_participate) || null_vslideup) && !is_config &&
+      ((vl_q == '0 && !all_participate) || slide_noop) && !is_config &&
       !ignore_zero_vl_check && !acc_resp_o.error && !(|reshuffle_req_d)) begin
       // If we are acknowledging a memory operation, we must tell Ariane that the memory
       // operation was resolved (to decrement its pending load/store counter)
@@ -3846,6 +3817,10 @@ endfunction
       store_zero_vl    = is_vstore;
     end
 
+    if (is_decoding && ara_req_d.direct_slide && acc_resp_o.req_ready && !illegal_insn) begin
+      vstart_d = '0;
+    end
+  
     acc_resp_o.load_complete = (~rs_load_complete_q) ? load_zero_vl | load_complete_q : '0;
     acc_resp_o.store_complete = reshuffle_pending_q ? '0 : store_zero_vl | store_complete_q;
     if (reshuffle_pending_q && rs_load_complete_i) begin

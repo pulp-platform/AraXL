@@ -171,6 +171,20 @@ module ara_cluster import ara_pkg::*; import rvv_pkg::*;  #(
   logic [NrClusters-1:0] sldu_completed, sldu_participating;
   logic [NrClusters-1:0] sldu_completed_d, sldu_completed_q;
   logic sldu_completed_all;
+  logic [NrClusters-1:0] slide_phase;
+  logic slide_phase_ack;
+
+  // All clusters join the generic slide, even with local VL=0. Update the
+  // acknowledgement only after every cluster has reached the same row.
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) 
+      slide_phase_ack <= 1'b0;
+    else if (&slide_phase)
+      slide_phase_ack <= 1'b1;
+    else if (!(|slide_phase))
+      slide_phase_ack <= 1'b0;
+  end
+
   logic sldu_completed_all_q1, sldu_completed_all_q2;
 
   for (genvar cluster=0; cluster < NrClusters; cluster++) begin : p_cluster
@@ -217,6 +231,8 @@ module ara_cluster import ara_pkg::*; import rvv_pkg::*;  #(
         .sldu_completed_o      (sldu_completed[cluster]    ),
         .sldu_pending_o        (sldu_participating[cluster]),
         .sldu_completed_sync_i (sldu_completed_all_q2      ),
+        .slide_phase_o         (slide_phase[cluster]       ),
+        .slide_phase_ack_i     (slide_phase_ack            ),
 
         // Ring
         .ring_data_r_i       (ring_data_l_cut        [cluster == NrClusters-1 ? 0 : cluster + 1]     ),

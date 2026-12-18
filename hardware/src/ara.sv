@@ -61,6 +61,8 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     output logic                    sldu_completed_o,
     output logic                    sldu_pending_o,
     input  logic                    sldu_completed_sync_i,
+    output logic                    slide_phase_o,
+    input  logic                    slide_phase_ack_i,
 
     // Interface with Ring Interconnect
     output remote_data_t ring_data_o,
@@ -187,7 +189,7 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
   logic      [NrLanes-1:0]                     sldu_result_gnt;
   logic      [NrLanes-1:0]                     sldu_result_final_gnt;
   logic                                        sldu_red_pending;
-  logic                                        sldu_red_completed;
+  logic                                        sldu_red_completed, sldu_idle;
   elen_t                                       vfirst_idx;
   logic                                        broadcast_valid;
 
@@ -206,6 +208,7 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .pe_req_valid_o        (pe_req_valid             ),
     .pe_vinsn_running_o    (pe_vinsn_running         ),
     .pe_req_ready_i        (pe_req_ready             ),
+    .sldu_idle_i           (sldu_idle                ),
     .pe_resp_i             (pe_resp                  ),
     .alu_vinsn_done_i      (alu_vinsn_done[0]        ),
     .mfpu_vinsn_done_i     (mfpu_vinsn_done[0]       ),
@@ -460,6 +463,7 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .pe_req_valid_i          (pe_req_valid                     ),
     .pe_vinsn_running_i      (pe_vinsn_running                 ),
     .pe_req_ready_o          (pe_req_ready[NrLanes+OffsetSlide]),
+    .idle_o                  (sldu_idle                        ),
     .pe_resp_o               (pe_resp[NrLanes+OffsetSlide]     ),
     .vfirst_idx_o            (vfirst_idx                       ),
     .broadcast_valid_o       (broadcast_valid                  ),
@@ -482,6 +486,8 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .sldu_red_pending_o      (sldu_red_pending                 ),
     .sldu_red_completed_o    (sldu_red_completed               ),
     .sldu_completed_sync_i   (sldu_completed_sync_i            ),
+    .slide_phase_o           (slide_phase_o                    ),
+    .slide_phase_ack_i       (slide_phase_ack_i                ),
     // Interface with the Mask unit
     .mask_i                  (mask                             ),
     .mask_valid_i            (mask_valid                       ),

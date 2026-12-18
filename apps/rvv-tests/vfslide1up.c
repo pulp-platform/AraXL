@@ -50,7 +50,10 @@ void TEST_CASE2() {
   VSET(16, e16, m1);
   VLOAD_16(v2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
   VLOAD_16(v1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+  // Load the two predicate bytes in the ordinary data layout.
+  VSET(2, e8, m1, tu, mu);
   VLOAD_8(v0, 0x55, 0x55);
+  VSET(16, e16, m1, tu, mu);
   asm volatile("vfslide1up.vf v1, v2, %[A], v0.t" ::[A] "f"(dscalar_16));
   VCMP_U16(4, v1, 0xbb81, -1, 2, -1, 4, -1, 6, -1, 8, -1, 10, -1, 12, -1, 14,
            -1);
@@ -62,7 +65,7 @@ void TEST_CASE2() {
   VSET(16, e32, m1);
   VLOAD_32(v2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
   VLOAD_32(v1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-  VLOAD_8(v0, 0xAA, 0xAA);
+  VLOAD_MASK_8(v0, 0xAA, 0xAA);
   asm volatile("vfslide1up.vf v1, v2, %[A], v0.t" ::[A] "f"(dscalar_32));
   VCMP_U32(5, v1, -1, 1, -1, 3, -1, 5, -1, 7, -1, 9, -1, 11, -1, 13, -1, 15);
 
@@ -73,7 +76,7 @@ void TEST_CASE2() {
   VSET(16, e64, m1);
   VLOAD_64(v2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
   VLOAD_64(v1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-  VLOAD_8(v0, 0x55, 0x55);
+  VLOAD_MASK_8(v0, 0x55, 0x55);
   asm volatile("vfslide1up.vf v1, v2, %[A], v0.t" ::[A] "f"(dscalar_64));
   VCMP_U64(6, v1, 0x3fed25da5d7296fe, -1, 2, -1, 4, -1, 6, -1, 8, -1, 10, -1,
            12, -1, 14, -1);

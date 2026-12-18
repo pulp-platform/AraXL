@@ -57,8 +57,6 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
   logic en_sync_mask_d, en_sync_mask_q;
 
   pe_req_t pe_req;
-  vlen_t slide_prefix_elements;
-  assign slide_prefix_elements = slide_prefix_lane_elements(pe_req, NrLanes, num_clusters_i);
   logic    pe_req_valid;
   logic    pe_req_ready;
 
@@ -557,32 +555,19 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
             hazard   : pe_req.hazard_vs2 | pe_req.hazard_vd,
             default  : '0
           };
-          operand_request_push[SlideAddrGenA] = pe_req.use_vs2;
-
-          unique case (pe_req.op)
-            VSLIDEUP: begin
-              operand_request_i[SlideAddrGenA].vl = (pe_req.vl + NrLanes - 1) / NrLanes;
-              if (!pe_req.use_scalar_op) begin
-                // SLDU inserts the skipped words into the operand stream.
-                // The first step starts at vs2[0] and subsequent steps read
-                // the shifted words from vd.
-                operand_request_i[SlideAddrGenA].vl -= slide_prefix_elements;
-                operand_request_i[SlideAddrGenA].vstart =
-                  pe_req.start_generic_slide ? '0 : slide_prefix_elements;
-                operand_request_push[SlideAddrGenA] = pe_req.use_vs2 &&
-                  operand_request_i[SlideAddrGenA].vl != 0;
-              end
-            end
-            VSLIDEDOWN: begin
-              operand_request_i[SlideAddrGenA].vstart = pe_req.use_scalar_op ? pe_req.vstart :
-                (pe_req.start_generic_slide ? slide_prefix_elements : '0);
-              operand_request_i[SlideAddrGenA].vl =
-                slidedown_lane_vl(pe_req, NrLanes, num_clusters_i);
-              operand_request_push[SlideAddrGenA] = pe_req.use_vs2 &&
-                operand_request_i[SlideAddrGenA].vl != 0;
-            end
-            default:;
-          endcase
+          if (pe_req.direct_slide) begin
+            automatic int unsigned word_shift = slide_word_shift(pe_req.vtype.vsew, NrLanes,
+                                                                 num_clusters_i);
+            automatic int unsigned lane_shift = int'(EW64) - int'(pe_req.vtype.vsew);
+            operand_request_i[SlideAddrGenA].vl =
+              slide_source_rows(pe_req, NrLanes, num_clusters_i) << lane_shift;
+            operand_request_i[SlideAddrGenA].vstart = pe_req.op == VSLIDEDOWN ?
+              vlen_t'((pe_req.slide_offset >> word_shift) << lane_shift) : '0;
+          end else begin
+            operand_request_i[SlideAddrGenA].vl = (pe_req.vl + NrLanes - 1) / NrLanes;
+          end
+          operand_request_push[SlideAddrGenA] = pe_req.use_vs2 &&
+            operand_request_i[SlideAddrGenA].vl != 0;
 
           // This vector instruction uses masks
           operand_request_i[MaskM] = '{
@@ -590,7 +575,7 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
             vs     : VMASK,
             eew    : pe_req.vtype.vsew,
             vtype  : pe_req.vtype,
-            vstart : vfu_operation_d.vstart,
+            vstart : pe_req.direct_slide ? '0 : vfu_operation_d.vstart,
             hazard : pe_req.hazard_vm | pe_req.hazard_vd,
             vl     : (pe_req.vl / NrLanes / 8) >> int'(pe_req.vtype.vsew),
             default: '0

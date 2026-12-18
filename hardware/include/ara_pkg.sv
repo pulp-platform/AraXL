@@ -297,10 +297,10 @@ package ara_pkg;
     // 2nd scalar operand: stride for constant-strided vector load/stores, slide offset for vector
     // slides
     elen_t stride;
-    elen_t tot_slide;
+    vlen_cluster_t slide_offset;
     logic is_stride_np2;
     
-    logic start_generic_slide;      // indicates that the current slide instruction is the start of a generic slide
+    logic direct_slide;             // Generic slide with a single source stream
     logic is_mask_instr;            // indicates if a reduction instruction is part of a mask instruction
     logic is_vmsof;                 // indicates for the xor instruction that a bit must be set due to VMSOF
     logic broadcast;                // vfirst value must be broadcasted from cluster 0 to all other clusters
@@ -414,10 +414,10 @@ package ara_pkg;
 
     // 2nd scalar operand: stride for constant-strided vector load/stores
     elen_t stride;
-    elen_t tot_slide;
+    vlen_cluster_t slide_offset;
     logic is_stride_np2;
 
-    logic start_generic_slide;      // indicates that the current slide instruction is the start of a generic slide
+    logic direct_slide;             // Generic slide with a single source stream
     logic is_mask_instr;            // indicates if a reduction instruction is part of a mask instruction
     logic is_vmsof;                 // indicates for the xor instruction that a bit must be set due to VMSOF
     logic broadcast;                // vfirst value must be broadcasted from cluster 0 to all other clusters
@@ -479,44 +479,33 @@ package ara_pkg;
     return $clog2(nr_lanes) + int'(num_clusters) + int'(rvv_pkg::EW64) - int'(sew);
   endfunction
 
-  function automatic vlen_t slide_prefix_lane_elements(pe_req_t req, int nr_lanes,
-                                                       num_cluster_t num_clusters);
-    return vlen_t'((req.tot_slide >> slide_word_shift(req.vtype.vsew, nr_lanes, num_clusters)) <<
-                   (int'(rvv_pkg::EW64) - int'(req.vtype.vsew)));
+  function automatic vlen_t slide_rows(input vlen_cluster_t vl, input int unsigned word_shift);
+    return vlen_t'((int'(vl) + (1 << word_shift) - 1) >> word_shift);
   endfunction
 
-  // Extend every cluster by the same number of rounds so later slide-by-one
-  // operations can still read the elements that enter the destination tail.
-  function automatic vlen_t slidedown_padded_vl(pe_req_t req, int nr_lanes,
+  // Maximum vl within a cluster
+  function automatic vlen_t slide_local_vlmax(rvv_pkg::vtype_t vtype);
+    vlen_t base_vlmax;
+    base_vlmax = vlen_t'(VLENB >> vtype.vsew);
+    return vtype.vlmul[2] ? base_vlmax >> (8 - int'(vtype.vlmul)) : base_vlmax << int'(vtype.vlmul);
+  endfunction
+
+  function automatic vlen_t slide_source_rows(pe_req_t req, int nr_lanes,
                                                num_cluster_t num_clusters);
-    int unsigned round_elements, round_shift, replay_steps, active_rounds, extra_rounds;
-    round_elements = nr_lanes << num_clusters;
-    round_shift = $clog2(nr_lanes) + int'(num_clusters);
-    replay_steps = int'(req.tot_slide &
-      ((elen_t'(1) << slide_word_shift(req.vtype.vsew, nr_lanes, num_clusters)) - 1));
-    active_rounds = (int'(req.vl_cluster) + round_elements - 1) >> round_shift;
-    extra_rounds = replay_steps == 0 ? 1 :
-      (replay_steps + round_elements - 1) >> round_shift;
-    return vlen_t'((active_rounds + extra_rounds) * nr_lanes);
-  endfunction
+    int unsigned word_shift, offset_rows, dest_rows, max_rows, requested_rows;
+    word_shift = slide_word_shift(req.vtype.vsew, nr_lanes, num_clusters);
+    offset_rows = int'(req.slide_offset) >> word_shift;
+    dest_rows = int'(slide_rows(req.vl_cluster, word_shift));
+    if (req.op == VSLIDEUP)
+      return vlen_t'(dest_rows - offset_rows);
 
-  // The lane requester stops at VLMAX. The SLDU inserts the remaining
-  // padding without reading past the source register group.
-  function automatic vlen_t slidedown_lane_vl(pe_req_t req, int nr_lanes,
-                                             num_cluster_t num_clusters);
-    int unsigned vlmax, available, required, source_start;
-    if (req.use_scalar_op)
-      return vlen_t'((int'(req.vl) + nr_lanes - 1) / nr_lanes);
-    vlmax = (VLENB >> req.eew_vs2) / nr_lanes;
-    if (req.vtype.vlmul[2])
-      vlmax >>= 8 - int'(req.vtype.vlmul);
-    else
-      vlmax <<= int'(req.vtype.vlmul);
-    source_start = req.start_generic_slide ?
-      int'(slide_prefix_lane_elements(req, nr_lanes, num_clusters)) : 0;
-    available = source_start < vlmax ? vlmax - source_start : 0;
-    required = int'(slidedown_padded_vl(req, nr_lanes, num_clusters)) / nr_lanes;
-    return vlen_t'(available < required ? available : required);
+    // Allow the last physical word of a fractional group. Writeback zeros
+    // elements beyond VLMAX, including those within this last word.
+    max_rows = int'(slide_rows(vlen_cluster_t'(slide_local_vlmax(req.vtype)),
+                               word_shift - int'(num_clusters)));
+    requested_rows = dest_rows + int'((req.slide_offset & ((1 << word_shift) - 1)) != 0);
+    if (offset_rows >= max_rows) return '0;
+    return vlen_t'(requested_rows < max_rows - offset_rows ? requested_rows : max_rows - offset_rows);
   endfunction
 
   typedef struct packed {

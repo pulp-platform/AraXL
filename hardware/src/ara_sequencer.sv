@@ -29,6 +29,7 @@ module ara_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::i
     output logic                            pe_req_valid_o,
     output logic              [NrVInsn-1:0] pe_vinsn_running_o,
     input  logic                [NrPEs-1:0] pe_req_ready_i,
+    input  logic                            sldu_idle_i,
     input  pe_resp_t            [NrPEs-1:0] pe_resp_i,
     input  logic                            alu_vinsn_done_i,
     input  logic                            mfpu_vinsn_done_i,
@@ -244,6 +245,18 @@ module ara_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::i
   // the MASKU insn to be sure that the forwarded value is the scalar one
   logic running_mask_insn_d, running_mask_insn_q;
 
+  logic direct_slide_running_d, direct_slide_running_q;
+  logic stall_slide_issue;
+  localparam int SlidePE = NrLanes + OffsetSlide;
+  // Streaming slides own the slide operand queues and the ring path until
+  // the final row retires. Other functional units may continue to issue.
+  assign stall_slide_issue = target_vfus_vec[VFU_SlideUnit] &&
+    ((direct_slide_running_q && |pe_vinsn_running_q[SlidePE]) ||
+     (ara_req_i.direct_slide &&
+      (!sldu_idle_i ||
+       (pe_req_valid_o && (pe_req_o.vfu == VFU_SlideUnit ||
+        pe_req_o.op inside {[VREDSUM:VWREDSUM], [VFREDUSUM:VFWREDOSUM]})))));
+
   // pe_req_ready_i comes from all the lanes
   // It is deasserted if the current request is stuck
   // because the target operand requesters are not ready in that lane
@@ -258,6 +271,7 @@ module ara_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::i
   always_comb begin: p_sequencer
     // Default assignments
     state_d               = state_q;
+    direct_slide_running_d = direct_slide_running_q;
     pe_vinsn_running_d    = pe_vinsn_running_q;
     read_list_d           = read_list_q;
     write_list_d          = write_list_q;
@@ -303,7 +317,7 @@ module ara_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::i
           // The target PE is ready, and we can handle another running vector instruction
           // Let instructions with priority pass be issued
           
-          if (&vinsn_queue_issue && !stall_lanes_desynch && !vinsn_running_full) begin
+          if (&vinsn_queue_issue && !stall_lanes_desynch && !vinsn_running_full && !stall_slide_issue) begin
             ///////////////
             //  Hazards  //
             ///////////////
@@ -352,9 +366,9 @@ module ara_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::i
               use_scalar_op : ara_req_i.use_scalar_op,
               swap_vs2_vd_op: ara_req_i.swap_vs2_vd_op,
               stride        : ara_req_i.stride,
-              tot_slide     : ara_req_i.tot_slide,
+              slide_offset  : ara_req_i.slide_offset,
               is_stride_np2 : ara_req_i.is_stride_np2,
-              start_generic_slide : ara_req_i.start_generic_slide,
+              direct_slide  : ara_req_i.direct_slide,
               is_mask_instr : ara_req_i.is_mask_instr,
               is_vmsof      : ara_req_i.is_vmsof,
               broadcast     : ara_req_i.broadcast,
@@ -385,12 +399,15 @@ module ara_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::i
                                                 pe_req_d.hazard_vs1 | pe_req_d.hazard_vs2;
 
             // We only issue instructions that take no operands if they have no hazards.
-            // Moreover, SLIDE instructions cannot be always chained
+            // Slides cannot always chain. A streaming slidedown can write
+            // zeros without issuing a source read that would wait on vd.
             // ToDo: optimize the case for vslide1down, vslide1up (wait 2 cycles, then chain)
             if (!(|{ara_req_i.use_vs1, ara_req_i.use_vs2, ara_req_i.use_vd_op, !ara_req_i.vm}) &&
                 |{pe_req_d.hazard_vs1, pe_req_d.hazard_vs2, pe_req_d.hazard_vm, pe_req_d.hazard_vd} ||
                 (pe_req_d.op == VSLIDEUP && |{pe_req_d.hazard_vd, pe_req_d.hazard_vs1, pe_req_d.hazard_vs2}) ||
-                (pe_req_d.op == VSLIDEDOWN && |{pe_req_d.hazard_vs1, pe_req_d.hazard_vs2}))
+                (pe_req_d.op == VSLIDEDOWN &&
+                 (|{pe_req_d.hazard_vs1, pe_req_d.hazard_vs2} ||
+                  (pe_req_d.direct_slide && |pe_req_d.hazard_vd))))
             begin
               ara_req_ready_o = 1'b0;
               pe_req_valid_d  = 1'b0;
@@ -402,7 +419,10 @@ module ara_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::i
               unique case (vfu(ara_req_i.op))
                 VFU_LoadUnit : pe_vinsn_running_d[NrLanes + OffsetLoad][vinsn_id_n]  = 1'b1;
                 VFU_StoreUnit: pe_vinsn_running_d[NrLanes + OffsetStore][vinsn_id_n] = 1'b1;
-                VFU_SlideUnit: pe_vinsn_running_d[NrLanes + OffsetSlide][vinsn_id_n] = 1'b1;
+                VFU_SlideUnit: begin
+                  pe_vinsn_running_d[SlidePE][vinsn_id_n] = 1'b1;
+                  direct_slide_running_d = ara_req_i.direct_slide;
+                end
                 VFU_MaskUnit : pe_vinsn_running_d[NrLanes + OffsetMask][vinsn_id_n]  = 1'b1;
                 VFU_None     : ;
                 default: for (int l = 0; l < NrLanes; l++)
@@ -488,6 +508,7 @@ module ara_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::i
       global_hazard_table_o <= '0;
 
       running_mask_insn_q <= 1'b0;
+      direct_slide_running_q <= 1'b0;
     end else begin
       state_q <= state_d;
 
@@ -503,6 +524,7 @@ module ara_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::i
       global_hazard_table_o <= global_hazard_table_d;
 
       running_mask_insn_q <= running_mask_insn_d;
+      direct_slide_running_q <= direct_slide_running_d;
     end
   end
 
