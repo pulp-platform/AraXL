@@ -998,6 +998,13 @@ package ara_pkg;
    return element_shuffle_index[byte_index];*/
   endfunction : shuffle_index
 
+  // For simpler elaboration in verilator
+  function automatic vlen_t shuffle_index_runtime(vlen_t byte_idx, int nr_lanes,
+                                                   rvv_pkg::vew_e ew);
+    /* verilator no_inline_task */
+    return shuffle_index(byte_idx, nr_lanes, ew);
+  endfunction
+
   // Function to find the offset to the vrf byte index 
   // To support the Axi bandwidth lesser than 64*N bits. 
   // The offsets below work for Cluster Axi bandwidth of 16*N, 32*N, 64*N.

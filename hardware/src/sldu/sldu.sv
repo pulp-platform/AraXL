@@ -850,7 +850,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
           // Shuffle the output enable
           for (int unsigned b = 0; b < 8*NrLanes; b++)
-            out_en_flat[shuffle_index(b, NrLanes, vinsn_issue_q.vtype.vsew)] = out_en_seq[b];
+            out_en_flat[shuffle_index_runtime(b, NrLanes, vinsn_issue_q.vtype.vsew)] = out_en_seq[b];
 
           // Mask the output enable with the mask vector
           out_en = out_en_flat & ({8*NrLanes{vinsn_issue_q.vm | (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu})}} | mask_q);
@@ -1297,7 +1297,8 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     is_ring_reduction = vinsn_ring.vfu inside {VFU_Alu, VFU_MFpu} && vinsn_ring_valid;
     is_ring_slide = ((vinsn_ring.op == VSLIDEDOWN) || (vinsn_ring.op == VSLIDEUP)) && vinsn_ring_valid;
     
-    last_elem_byte_idx = shuffle_index((vinsn_ring.vl-1) << vinsn_ring.vtype.vsew, NrLanes, vinsn_ring.vtype.vsew);
+    last_elem_byte_idx = shuffle_index_runtime((vinsn_ring.vl-1) << vinsn_ring.vtype.vsew,
+                                               NrLanes, vinsn_ring.vtype.vsew);
     last_elem_offset = last_elem_byte_idx[2:0]; // Find offset within the 8B
     finish_last_result = 1'b0;
     receive_ring_packet = fifo_ring_valid_inp;

@@ -110,7 +110,7 @@ module sldu_direct import ara_pkg::*; import rvv_pkg::*; #(
   // The byte permutation within one lane is its own inverse at each SEW.
   function automatic elen_t permute_bytes(elen_t data, vew_e sew);
     for (int b = 0; b < ELENB; b++)
-      permute_bytes[b*8 +: 8] = data[shuffle_index(vlen_t'(b), 1, sew)*8 +: 8];
+      permute_bytes[b*8 +: 8] = data[shuffle_index_runtime(vlen_t'(b), 1, sew)*8 +: 8];
   endfunction
 
   // MASKU presents one coherent word across the lanes and can omit inactive
@@ -149,7 +149,7 @@ module sldu_direct import ara_pkg::*; import rvv_pkg::*; #(
     end
     assign result_o[lane] = permute_bytes(sequential_word, sew_q);
     for (genvar b = 0; b < ELENB; b++) begin : gen_be
-      assign result_be_o[lane][b] = sequential_be[byte_idx_t'(shuffle_index(vlen_t'(b), 1, sew_q))] &&
+      assign result_be_o[lane][b] = sequential_be[byte_idx_t'(shuffle_index_runtime(vlen_t'(b), 1, sew_q))] &&
                                     (vm_q || mask_i[lane][b]);
     end
   end
