@@ -2,6 +2,12 @@
 // Solderpad Hardware License, Version 0.51, see LICENSE for details.
 // SPDX-License-Identifier: SHL-0.51
 
+// Streams vslideup and vslidedown one vector register file row at a time.
+// Source words are routed to their destination lanes, over the ring when crossing
+// clusters. Each lane combines adjacent source words as needed for writeback.
+// A phase handshake gates the start of each row across all clusters, including
+// those with no active destination elements.
+
 module sldu_direct import ara_pkg::*; import rvv_pkg::*; #(
     parameter int unsigned NrLanes = 4,
     parameter type vaddr_t = logic,
@@ -181,37 +187,43 @@ module sldu_direct import ara_pkg::*; import rvv_pkg::*; #(
     send_lane_d   = send_lane_q;
 
     case (state_q)
-      Idle: if (start_i) begin
-        row_d         = '0;
-        previous_d    = '0;
-        offset_d      = req_i.slide_offset;
-        source_rows_d = slide_source_rows(req_i, NrLanes, num_clusters_i);
-        dest_rows_d   = slide_rows(req_i.vl_cluster, request_shift);
-        offset_rows_d = vlen_t'(req_i.slide_offset >> request_shift);
-        write_limit_d = req_i.op == VSLIDEDOWN ?
-          (vlen_cluster_t'(slide_local_vlmax(req_i.vtype)) << num_clusters_i) - req_i.slide_offset :
-          req_i.slide_offset;
-        vl_d          = req_i.vl;
-        start_d       = req_i.vstart;
-        base_d        = vaddr_t'(vaddr(req_i.vd, NrLanes));
-        sew_d         = req_i.vtype.vsew;
-        id_d          = req_i.id;
-        down_d        = req_i.op == VSLIDEDOWN;
-        vm_d          = req_i.vm;
-        phase_d       = ~phase_q;
-        state_d       = Sync;
+      Idle: begin
+        if (start_i) begin
+          row_d         = '0;
+          previous_d    = '0;
+          offset_d      = req_i.slide_offset;
+          source_rows_d = slide_source_rows(req_i, NrLanes, num_clusters_i);
+          dest_rows_d   = slide_rows(req_i.vl_cluster, request_shift);
+          offset_rows_d = vlen_t'(req_i.slide_offset >> request_shift);
+          write_limit_d = req_i.op == VSLIDEDOWN ?
+            (vlen_cluster_t'(slide_local_vlmax(req_i.vtype)) << num_clusters_i) - req_i.slide_offset :
+            req_i.slide_offset;
+          vl_d          = req_i.vl;
+          start_d       = req_i.vstart;
+          base_d        = vaddr_t'(vaddr(req_i.vd, NrLanes));
+          sew_d         = req_i.vtype.vsew;
+          id_d          = req_i.id;
+          down_d        = req_i.op == VSLIDEDOWN;
+          vm_d          = req_i.vm;
+          phase_d       = ~phase_q;
+          state_d       = Sync;
+        end
       end
-      Sync: if (phase_ack_i == phase_q || num_clusters_i == 0) begin
-        if (done_o) state_d = Idle;
-        else begin
-          current_d   = '0;
-          send_lane_d = '0;
-          received_d  = '0;
-          state_d     = Transfer;
+      Sync: begin
+        if (phase_ack_i == phase_q || num_clusters_i == 0) begin
+          if (done_o)
+            state_d = Idle;
+          else begin
+            current_d   = '0;
+            send_lane_d = '0;
+            received_d  = '0;
+            state_d     = Transfer;
+          end
         end
       end
       Transfer: begin
-        if (|operand_ready_o) send_lane_d = send_lane_q + 1;
+        if (|operand_ready_o)
+          send_lane_d = send_lane_q + 1;
         if (local_receive) begin
           current_d[local_dest_lane] = permute_bytes(tx_o.data, sew_q);
           received_d[local_dest_lane] = 1'b1;
