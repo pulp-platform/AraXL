@@ -708,8 +708,8 @@ void fft_r2dif_vec(float *samples_re, float *samples_im,
                               twiddle_im, vl);
 
     if (i != log2_nfft - 1) {
-      upper_wing_re = __riscv_vslideup_vx_f32m1_m(mask_vec, upper_wing_re,
-                                                  vbuf_re, vl_slamt, vl);
+      upper_wing_re = __riscv_vslideup_vx_f32m1_mu(mask_vec, upper_wing_re,
+                                                   vbuf_re, vl_slamt, vl);
     }
 
     lower_wing_im = cmplx_mul_im_vv(lower_wing_re, lower_wing_im, twiddle_re,
@@ -731,8 +731,8 @@ void fft_r2dif_vec(float *samples_re, float *samples_im,
       twiddles_im += vl;
 
       // Permutate the numbers
-      upper_wing_im = __riscv_vslideup_vx_f32m1_m(mask_vec, upper_wing_im,
-                                                  lower_wing_im, vl_slamt, vl);
+      upper_wing_im = __riscv_vslideup_vx_f32m1_mu(mask_vec, upper_wing_im,
+                                                   lower_wing_im, vl_slamt, vl);
       lower_wing_re =
           __riscv_vmerge_vvm_f32m1(vbuf1_re, lower_wing_re, mask_vec, vl);
       // Pre load twiddle factors
