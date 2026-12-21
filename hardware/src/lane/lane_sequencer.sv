@@ -556,13 +556,10 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
             default  : '0
           };
           if (pe_req.direct_slide) begin
-            automatic int unsigned word_shift = slide_word_shift(pe_req.vtype.vsew, NrLanes,
-                                                                 num_clusters_i);
+            automatic int unsigned word_shift = slide_word_shift(pe_req.vtype.vsew, NrLanes, num_clusters_i);
             automatic int unsigned lane_shift = int'(EW64) - int'(pe_req.vtype.vsew);
-            operand_request_i[SlideAddrGenA].vl =
-              slide_source_rows(pe_req, NrLanes, num_clusters_i) << lane_shift;
-            operand_request_i[SlideAddrGenA].vstart = pe_req.op == VSLIDEDOWN ?
-              vlen_t'((pe_req.slide_offset >> word_shift) << lane_shift) : '0;
+            operand_request_i[SlideAddrGenA].vl = slide_source_rows(pe_req, NrLanes, num_clusters_i) << lane_shift;
+            operand_request_i[SlideAddrGenA].vstart = pe_req.op == VSLIDEDOWN ? vlen_t'((pe_req.slide_offset >> word_shift) << lane_shift) : '0;
           end else begin
             operand_request_i[SlideAddrGenA].vl = (pe_req.vl + NrLanes - 1) / NrLanes;
           end

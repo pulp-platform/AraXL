@@ -471,12 +471,15 @@ package ara_pkg;
        tail >= cluster_start + nr_lanes ? nr_lanes : tail - cluster_start));
   endfunction
 
-  // A VRF word holds one 64-bit lane word from every lane in every cluster.
-  function automatic int unsigned slide_word_shift(rvv_pkg::vew_e sew, int nr_lanes,
-                                                   num_cluster_t num_clusters);
+  // For the following helper functions:
+  // 1 row is considered 64-bits x NrLanes x NrClusters
+  
+  // Find the number of vector elements in 1 row
+  function automatic int unsigned slide_word_shift(rvv_pkg::vew_e sew, int nr_lanes, num_cluster_t num_clusters);
     return $clog2(nr_lanes) + int'(num_clusters) + int'(rvv_pkg::EW64) - int'(sew);
   endfunction
 
+  // Find the number of rows based on vector length
   function automatic vlen_t slide_rows(input vlen_cluster_t vl, input int unsigned word_shift);
     return vlen_t'((int'(vl) + (1 << word_shift) - 1) >> word_shift);
   endfunction
@@ -488,8 +491,7 @@ package ara_pkg;
     return vtype.vlmul[2] ? base_vlmax >> (8 - int'(vtype.vlmul)) : base_vlmax << int'(vtype.vlmul);
   endfunction
 
-  function automatic vlen_t slide_source_rows(pe_req_t req, int nr_lanes,
-                                               num_cluster_t num_clusters);
+  function automatic vlen_t slide_source_rows(pe_req_t req, int nr_lanes, num_cluster_t num_clusters);
     int unsigned word_shift, offset_rows, dest_rows, max_rows, requested_rows;
     word_shift = slide_word_shift(req.vtype.vsew, nr_lanes, num_clusters);
     offset_rows = int'(req.slide_offset) >> word_shift;
@@ -499,10 +501,10 @@ package ara_pkg;
 
     // Allow the last physical word of a fractional group. Writeback zeros
     // elements beyond VLMAX, including those within this last word.
-    max_rows = int'(slide_rows(vlen_cluster_t'(slide_local_vlmax(req.vtype)),
-                               word_shift - int'(num_clusters)));
+    max_rows = int'(slide_rows(vlen_cluster_t'(slide_local_vlmax(req.vtype)), word_shift - int'(num_clusters)));
     requested_rows = dest_rows + int'((req.slide_offset & ((1 << word_shift) - 1)) != 0);
-    if (offset_rows >= max_rows) return '0;
+    if (offset_rows >= max_rows)
+      return '0;
     return vlen_t'(requested_rows < max_rows - offset_rows ? requested_rows : max_rows - offset_rows);
   endfunction
 

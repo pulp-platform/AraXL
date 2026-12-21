@@ -361,7 +361,6 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
   typedef logic [IN_READY_CNT_WIDTH-1:0] in_ready_cnt_t;
   logic in_ready_cnt_en, in_ready_cnt_clr;
   in_ready_cnt_t in_ready_cnt_delta_q, in_ready_cnt_q;
-  in_ready_cnt_t in_ready_threshold_d, in_ready_threshold_q;
 
   // assign operand slices to be processed by popcount and lzc
   assign vcpop_slice  = vcpop_operand[(iteration_count_q[idx_width(N_SLICES_CPOP)-1:0] * VcpopParallelism) +: VcpopParallelism];
@@ -437,7 +436,6 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
     vcpop_operand       = '0;
     vl_mask             = '0;
     masku_operand_ready = '0;
-    in_ready_threshold_d   = in_ready_threshold_q;
     in_ready_cnt_clr    = '0;
 
     if (vinsn_issue_valid) begin
@@ -1227,35 +1225,33 @@ module masku import ara_pkg::*; import rvv_pkg::*; #(
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      vinsn_running_q    <= '0;
-      read_cnt_q         <= '0;
-      issue_cnt_q        <= '0;
-      commit_cnt_q       <= '0;
-      vrf_pnt_q          <= '0;
-      mask_pnt_q         <= '0;
-      pe_resp_o          <= '0;
-      result_final_gnt_q <= '0;
-      popcount_q         <= '0;
-      vfirst_count_q     <= '0;
-      in_ready_threshold_q    <= '0;
+      vinsn_running_q        <= '0;
+      read_cnt_q             <= '0;
+      issue_cnt_q            <= '0;
+      commit_cnt_q           <= '0;
+      vrf_pnt_q              <= '0;
+      mask_pnt_q             <= '0;
+      pe_resp_o              <= '0;
+      result_final_gnt_q     <= '0;
+      popcount_q             <= '0;
+      vfirst_count_q         <= '0;
       iota_tx_o              <= '0;
       iota_tx_valid_o        <= 1'b0;
-      vector_write_pending_q   <= '0;
+      vector_write_pending_q <= '0;
     end else begin
-      vinsn_running_q    <= vinsn_running_d;
-      read_cnt_q         <= read_cnt_d;
-      issue_cnt_q        <= issue_cnt_d;
-      commit_cnt_q       <= commit_cnt_d;
-      vrf_pnt_q          <= vrf_pnt_d;
-      mask_pnt_q         <= mask_pnt_d;
-      pe_resp_o          <= pe_resp;
-      result_final_gnt_q <= result_final_gnt_d;
-      popcount_q         <= popcount_d;
-      vfirst_count_q     <= vfirst_count_d;
-      in_ready_threshold_q    <=       in_ready_threshold_d;
+      vinsn_running_q        <= vinsn_running_d;
+      read_cnt_q             <= read_cnt_d;
+      issue_cnt_q            <= issue_cnt_d;
+      commit_cnt_q           <= commit_cnt_d;
+      vrf_pnt_q              <= vrf_pnt_d;
+      mask_pnt_q             <= mask_pnt_d;
+      pe_resp_o              <= pe_resp;
+      result_final_gnt_q     <= result_final_gnt_d;
+      popcount_q             <= popcount_d;
+      vfirst_count_q         <= vfirst_count_d;
       iota_tx_o              <= iota_tx_d;
       iota_tx_valid_o        <= iota_tx_valid_d;
-      vector_write_pending_q   <= vector_write_pending_d;
+      vector_write_pending_q <= vector_write_pending_d;
     end
   end
 
