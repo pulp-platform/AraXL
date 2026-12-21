@@ -183,18 +183,19 @@ module ara_cluster import ara_pkg::*; import rvv_pkg::*;  #(
   `FF(sldu_completed_sync, sldu_release, 1'b0, clk_i, rst_ni);
 
   logic [NrClusters-1:0] slide_phase;
-  logic slide_phase_ack;
+  logic slide_phase_ack, slide_phase_ack_d;
 
   // All clusters join the generic slide, even with local VL=0. Update the
   // acknowledgement only after every cluster has reached the same row.
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) 
-      slide_phase_ack <= 1'b0;
-    else if (&slide_phase)
-      slide_phase_ack <= 1'b1;
+  always_comb begin
+    slide_phase_ack_d = slide_phase_ack;
+    if (&slide_phase)
+      slide_phase_ack_d = 1'b1;
     else if (!(|slide_phase))
-      slide_phase_ack <= 1'b0;
+      slide_phase_ack_d = 1'b0;
   end
+
+  `FF(slide_phase_ack, slide_phase_ack_d, 1'b0, clk_i, rst_ni);
 
   for (genvar cluster=0; cluster < NrClusters; cluster++) begin : p_cluster
       ara_macro #(
