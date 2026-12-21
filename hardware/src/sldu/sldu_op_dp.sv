@@ -1,6 +1,7 @@
 // Copyright 2023-2025 ETH Zurich and University of Bologna.
 // Solderpad Hardware License, Version 0.51, see LICENSE for details.
 // SPDX-License-Identifier: SHL-0.51
+//
 // Author: Matteo Perotti <mperotti@iis.ee.ethz.ch>
 
 module sldu_op_dp import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::idx_width; #(
