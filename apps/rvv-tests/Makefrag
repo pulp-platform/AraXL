@@ -184,7 +184,7 @@ ara_tests_all = vaadd \
             vcompress \
             vreshuffle
 
-# Mask instructions include their extended cases through shared mask_test.h setup.
+# These are the tests currently running on the CI
 ara_tests = vadd \
                vwadd \
                vand \
