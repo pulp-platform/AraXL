@@ -7,13 +7,18 @@ set -euo pipefail
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 
-# Register each test once. Both simulator backends and the suite use this list.
-# Arguments: name, package group, RTL sources (space separated), completion
-# printf format (one %s for the cluster count), extra completion marker, and
-# optional Verilator warning flags. Top-level names follow <name>_tb.
+# Register one test per DUT module. Names match the DUT and <name>_tb.sv.
+# Arguments: name, package group, DUT source followed by RTL dependencies,
+# newline-separated completion formats (one %s for coverage values 2/4/8/16),
+# extra completion marker, and optional Verilator warning flags.
 tests=()
 declare -A package_groups rtl_sources pass_formats extra_markers verilator_flags
 register_test() {
+  local dut_source=${3%% *}
+  if [[ -n ${rtl_sources[$1]+registered} || $dut_source != */"$1.sv" ]]; then
+    printf 'Test must be registered once under its DUT module name: %s (%s)\n' "$1" "$dut_source" >&2
+    exit 2
+  fi
   tests+=("$1")
   package_groups[$1]=$2
   rtl_sources[$1]=$3
@@ -22,18 +27,24 @@ register_test() {
   verilator_flags[$1]=${6:-}
 }
 
-register_test align_transition ara hardware/src/vlsu/align_stage.sv \
+register_test align_stage ara hardware/src/vlsu/align_stage.sv \
   'PASS align transition: C=%s stall=0' 'PASS align transition: C=2 stall=1'
 register_test axi_inval_filter axi hardware/src/axi_inval_filter.sv \
   'PASS AXI invalidation: C=%s '
-register_test indexed_read ara hardware/src/vlsu/global_ldst.sv \
+register_test global_ldst ara hardware/src/vlsu/global_ldst.sv \
   'PASS indexed read backpressure: C=%s '
-register_test mask_transfer ara hardware/src/vlsu/shuffle_stage.sv \
-  'PASS mask transfers: C=%s,'
-register_test reshuffle_dispatcher ara hardware/src/ara_dispatcher.sv \
-  'RESHUFFLE DISPATCHER PASS C=%s' 'RESHUFFLE DISPATCHER REGRESSION PASS (' '-Wno-ENUMVALUE'
-register_test store_transition ara hardware/src/vlsu/shuffle_stage.sv \
-  'PASS store transitions: C=%s,'
+register_test shuffle_stage ara hardware/src/vlsu/shuffle_stage.sv \
+  $'PASS mask transfers: C=%s,\nPASS store transitions: C=%s,' 'SHUFFLE STAGE REGRESSION PASS'
+register_test ara_dispatcher ara hardware/src/ara_dispatcher.sv \
+  $'RESHUFFLE DISPATCHER PASS C=%s\nPASS runtime clusters: C=%s ' 'ARA DISPATCHER REGRESSION PASS' '-Wno-ENUMVALUE'
+register_test acc_dispatcher ara hardware/deps/ariane/core/acc_dispatcher.sv \
+  'PASS accelerator dispatch: stall_cycles=%s '
+register_test masku ara hardware/src/masku/masku.sv \
+  $'PASS masku: C=%s scalar_cases=1064 prefix_cases=480\nPASS iota MASKU: C=%s cases=32\nPASS vid MASKU: C=%s cases=24' 'MASKU REGRESSION PASS'
+register_test valu ara 'hardware/src/lane/valu.sv hardware/src/lane/simd_alu.sv hardware/src/lane/fixed_p_rounding.sv' \
+  $'PASS scalar reduction preservation: C=%s cases=12\nPASS whole-register move restart: C=%s cases=4' 'VALU REGRESSION PASS'
+register_test sldu ara 'hardware/src/sldu/sldu.sv hardware/src/sldu/sldu_direct.sv hardware/src/sldu/sldu_op_dp.sv' \
+  $'PASS prefix broadcasts: C=%s cases=\nPASS iota ring: C=%s carries=\nPASS streaming slides: C=%s cases=2\nPASS legacy slide backpressure: C=%s\nPASS ordered lane forwarding: C=%s' 'SLDU REGRESSION PASS'
 
 case "${1:-}" in
   --list) printf '%s\n' "${tests[@]}"; exit 0 ;;
@@ -138,7 +149,17 @@ else
   # Timing uses C++20 coroutines. An explicit compiler override must also
   # replace the installed Verilator's compiler-specific warning/tuning flags
   # (e.g. Clang's -fbracket-depth and -Qunused-arguments are invalid for GCC).
-  build_args=(-C "$build_dir" -f "V${test}_tb.mk" -j "${JOBS:-4}" OBJCACHE=
+  # Large timing drivers are expensive for GCC to optimize. Compile their
+  # coroutine objects at O0 and keep normal optimization for the DUT logic.
+  coroutine_flags="$build_dir/coroutine_flags.mk"
+  : > "$coroutine_flags"
+  for source in "$build_dir"/*.cpp; do
+    if grep -Fq 'VlCoroutine ' "$source"; then
+      object=${source##*/}
+      printf '%s: OPT_FAST = -O0\n' "${object%.cpp}.o" >> "$coroutine_flags"
+    fi
+  done
+  build_args=(-C "$build_dir" -f "V${test}_tb.mk" -f "$coroutine_flags" -j "${JOBS:-4}" OBJCACHE=
               CFG_CXXFLAGS_COROUTINES=-std=c++20)
   if [[ -n ${CXX:-} ]]; then
     build_args+=("CXX=$CXX" "LINK=$CXX"
@@ -158,12 +179,14 @@ if grep -Eq '\*\* (Error|Fatal|Failure):|%Error:|%Fatal:' "$build_dir/transcript
   printf 'Simulation reported an error: %s\n' "$build_dir/transcript" >&2
   exit 1
 fi
-for clusters in 2 4 8 16; do
-  printf -v marker "${pass_formats[$test]}" "$clusters"
-  if ! grep -Fq "$marker" "$build_dir/transcript"; then
-    printf 'Missing completion marker: %s\n' "$marker" >&2
-    exit 1
-  fi
+for coverage in 2 4 8 16; do
+  while IFS= read -r format; do
+    printf -v marker "$format" "$coverage"
+    if ! grep -Fq "$marker" "$build_dir/transcript"; then
+      printf 'Missing completion marker: %s\n' "$marker" >&2
+      exit 1
+    fi
+  done <<< "${pass_formats[$test]}"
 done
 if [[ -n ${extra_markers[$test]} ]]; then
   grep -Fq "${extra_markers[$test]}" "$build_dir/transcript"

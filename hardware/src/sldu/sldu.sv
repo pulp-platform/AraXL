@@ -3,12 +3,13 @@
 // SPDX-License-Identifier: SHL-0.51
 //
 // Author: Matheus Cavalcante <matheusd@iis.ee.ethz.ch>
+//         Navaneeth Kunhi Purayil <nkunhi@iis.ee.ethz.ch>
 // Description:
 // This is Ara's slide unit. It is responsible for running the vector slide (up/down)
 // instructions, which need access to the whole Vector Register File.
 
 module sldu import ara_pkg::*; import rvv_pkg::*; #(
-    parameter  int  unsigned NrLanes   = 0,
+    parameter  int  unsigned NrLanes      = 0,
     parameter  type          vaddr_t = logic, // Type used to address vector register file elements
     // Dependant parameters. DO NOT CHANGE!
     localparam int  unsigned DataWidth = $bits(elen_t), // Width of the lane datapath
@@ -26,6 +27,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     input  logic                   pe_req_valid_i,
     input  logic     [NrVInsn-1:0] pe_vinsn_running_i,
     output logic                   pe_req_ready_o,
+    output logic                   idle_o,
     output pe_resp_t               pe_resp_o,
     // Interface with the lanes
     input  elen_t    [NrLanes-1:0] sldu_operand_i,
@@ -44,9 +46,11 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     output sldu_mux_e              sldu_issue_mux_sel_o,
     output sldu_mux_e              sldu_commit_mux_sel_o,
     output logic     [NrLanes-1:0] sldu_red_valid_o,
-    output logic                   sldu_red_pending_o,
-    output logic                   sldu_red_completed_o,
-    input  logic                   sldu_completed_sync_i,
+    output logic     sldu_red_pending_o,
+    output logic     sldu_red_completed_o,
+    input  logic     sldu_completed_sync_i,
+    output logic     slide_phase_o,
+    input  logic     slide_phase_ack_i,
     // Interface with the Mask Unit
     input  strb_t    [NrLanes-1:0] mask_i,
     input  logic     [NrLanes-1:0] mask_valid_i,
@@ -58,19 +62,31 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
     input  remote_data_t sldu_ring_i,
     input  logic  sldu_ring_valid_i,
-    output logic  sldu_ring_ready_o
+    output logic  sldu_ring_ready_o,
+    // Interface with masku
+    input  iota_carry_t iota_tx_i,
+    input  logic iota_tx_valid_i,
+    output logic iota_tx_ready_o,
+    output vlen_cluster_t iota_rx_o,
+    output logic iota_rx_valid_o,
+    input  logic iota_rx_ready_i,
 
+    // Scalar result for vsfb, vsif and vsof
+    output elen_t vfirst_idx_o,
+    output logic  broadcast_valid_o
   );
 
   `include "common_cells/registers.svh"
 
   import cf_math_pkg::idx_width;
 
-  id_cluster_t max_cluster_id; 
-  assign max_cluster_id = (1 << num_clusters_i) - 1;
+  logic [$clog2(MaxNrClusters):0] tot_clusters;
+  logic [$clog2(NrLanes*MaxNrClusters):0] tot_lanes;
+  id_cluster_t max_cluster_id;
 
-  logic [$clog2(NrLanes*MaxNrClusters):0] total_lanes;
-  assign total_lanes = NrLanes << num_clusters_i;
+  assign tot_clusters = 1 << num_clusters_i;
+  assign tot_lanes = NrLanes * tot_clusters;
+  assign max_cluster_id = id_cluster_t'(tot_clusters - 1);
 
   ////////////////////////////////
   //  Vector instruction queue  //
@@ -79,8 +95,15 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   // We store a certain number of in-flight vector instructions
   localparam VInsnQueueDepth = SlduInsnQueueDepth;
 
+  typedef struct packed {
+    vlen_t rows;
+    logic  has_tail;
+    logic  short_tail;
+  } slide_packet_shape_t;
+
   struct packed {
     pe_req_t [VInsnQueueDepth-1:0] vinsn;
+    slide_packet_shape_t [VInsnQueueDepth-1:0] packet_shape;
 
     // Each instruction can be in one of the three execution phases.
     // - Being accepted (i.e., it is being stored for future execution in this
@@ -107,22 +130,28 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   } vinsn_queue_d, vinsn_queue_q;
 
   pe_req_t vinsn_issue_q;
+  slide_packet_shape_t slide_issue_shape_q;
   logic vinsn_issue_valid_q;
+
   // Is the vector instruction queue full?
   logic vinsn_queue_full;
   assign vinsn_queue_full = (vinsn_queue_q.commit_cnt == VInsnQueueDepth);
 
   // Do we have a vector instruction ready to be issued?
   `FF(vinsn_issue_q, vinsn_queue_d.vinsn[vinsn_queue_d.issue_pnt], '0)
+  `FF(slide_issue_shape_q, vinsn_queue_d.packet_shape[vinsn_queue_d.issue_pnt], '0)
   `FF(vinsn_issue_valid_q, vinsn_queue_d.issue_cnt != '0, 1'b0)
 
   // Do we have a vector instruction with results being committed?
   pe_req_t vinsn_commit;
   logic    vinsn_commit_valid;
+  vid_t    vinsn_commit_id_d, vinsn_commit_id_q;
+
   assign vinsn_commit       = vinsn_queue_q.vinsn[vinsn_queue_q.commit_pnt];
   assign vinsn_commit_valid = (vinsn_queue_q.commit_cnt != '0);
+  assign vinsn_commit_id_d  = vinsn_commit.id;
 
-  // Do we have a vector instruction waiting for ring packets?
+  logic [$clog2(MAXVL/NrLanes)-1:0] offset;
   pe_req_t vinsn_ring;
   logic    vinsn_ring_valid;
   assign vinsn_ring       = vinsn_queue_q.vinsn[vinsn_queue_q.ring_pnt];
@@ -130,9 +159,11 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      vinsn_queue_q <= '0;
+      vinsn_queue_q     <= '0;
+      vinsn_commit_id_q <= '0; 
     end else begin
       vinsn_queue_q <= vinsn_queue_d;
+      vinsn_commit_id_q <= vinsn_commit_id_d;
     end
   end
 
@@ -199,94 +230,45 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   elen_t [NrLanes-1:0] sldu_operand;
   logic  [NrLanes-1:0] sldu_operand_valid;
   logic  [NrLanes-1:0] sldu_operand_ready;
-  target_fu_e [NrLanes-1:0] sldu_operand_target_fu_d, sldu_operand_target_fu_q;
+  logic [NrLanes-1:0] sldu_operand_in_valid, sldu_operand_in_ready;
 
-  // Don't handshake if the operands target the addrgen!
-  // Moreover, when computing NP2 slides, loop over the same data!
-  elen_t [NrLanes-1:0] sldu_operand_d;
-  logic [NrLanes-1:0]  sldu_operand_valid_d;
-  logic [NrLanes-1:0]  sldu_operand_ready_q;
-
-  typedef enum logic {
-    NP2_BUFFER_PNT,
-    NP2_RESULT_PNT
-  } np2_result_queue_pnt_e;
-
-  typedef enum logic {
-    NP2_EXT_SEL,
-    NP2_LOOP_SEL
-  } np2_loop_mux_e;
-  np2_loop_mux_e np2_loop_mux_sel_d, np2_loop_mux_sel_q;
-
-  logic slide_np2_buf_valid_d, slide_np2_buf_valid_q;
-  
-  // To have a reference data
-  elen_t [NrLanes-1:0] sldu_operand_ref_d, sldu_operand_ref_q, sldu_operand_ref_p2, sldu_operand_ref;
-  logic [NrLanes-1:0]  sldu_operand_ref_valid_d, sldu_operand_ref_valid_q, sldu_operand_ref_valid;
-  logic [NrLanes-1:0]  sldu_operand_ref_ready;
-
-  for (genvar l = 0; l < NrLanes; l++) begin
+  // The local permutation and ring send use the same buffered lane words.
+  for (genvar l = 0; l < NrLanes; l++) begin : gen_spill
     spill_register #(
       .T(elen_t)
     ) i_sldu_spill_register (
       .clk_i  (clk_i                      ),
       .rst_ni (rst_ni                     ),
-      .valid_i(sldu_operand_valid_d[l]    ),
-      .ready_o(sldu_operand_ready_q[l]    ),
-      .data_i (sldu_operand_d[l]          ),
+      .valid_i(sldu_operand_in_valid[l]   ),
+      .ready_o(sldu_operand_in_ready[l]   ),
+      .data_i (sldu_operand_i[l]          ),
       .valid_o(sldu_operand_valid[l]      ),
       .ready_i(sldu_operand_ready[l]      ),
       .data_o (sldu_operand[l]            )
     );
-    
-    // To buffer the input data for reference
-    // Done since sldu_operand changes for non power of 2 slides
-    spill_register #(
-      .T(elen_t)
-    ) i_sldu_ref_register (
-      .clk_i  (clk_i                      ),
-      .rst_ni (rst_ni                     ),
-      .valid_i(sldu_operand_ref_valid_d[l]    ),
-      .ready_o(),
-      .data_i (sldu_operand_ref_d[l]          ),
-      .valid_o(sldu_operand_ref_valid[l]      ),
-      .ready_i(sldu_operand_ref_ready[l]      ),
-      .data_o (sldu_operand_ref_p2[l]            )
-    );
-  end
-  
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      sldu_operand_ref_q <= '0;
-      sldu_operand_ref_valid_q <= 1'b0;
-    end else begin
-      sldu_operand_ref_q <= sldu_operand_ref_d;
-      sldu_operand_ref_valid_q <= sldu_operand_ref_valid_d;
-    end
   end
 
-  always_comb begin
-    // Tracking a reference to send ring data
-    sldu_operand_ref_d = np2_loop_mux_sel_q == NP2_EXT_SEL ? sldu_operand_d : sldu_operand_ref_q;
-    sldu_operand_ref_valid_d = np2_loop_mux_sel_q == NP2_EXT_SEL ? sldu_operand_valid_d : sldu_operand_ref_valid_q;
-    sldu_operand_ref = vinsn_issue_q.is_stride_np2 ? sldu_operand_ref_d : sldu_operand_ref_p2;
-  end
+  logic direct_active, direct_start, direct_done;
+  vid_t direct_id;
+  logic [NrLanes-1:0] direct_operand_valid, direct_operand_ready;
+  logic [NrLanes-1:0] direct_result_valid;
+  vaddr_t direct_result_addr;
+  elen_t [NrLanes-1:0] direct_result;
+  strb_t [NrLanes-1:0] direct_result_be;
+  logic direct_mask_ready;
+  remote_data_t direct_packet;
+  logic direct_tx_valid, direct_rx_ready, direct_tx_ready;
 
-  always_comb begin
-    for (int l = 0; l < NrLanes; l++) begin
-      sldu_operand_d[l] = sldu_operand_i[l];
-      sldu_operand_valid_d[l] = (sldu_operand_queue_valid_i[l] && (sldu_operand_target_fu_i[l] == ALU_SLDU)) || (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu} && sldu_red_operand_valid_i[l]);
-      sldu_operand_ready_o[l] = sldu_operand_ready_q[l] & sldu_operand_valid_d[l];
-    end
-  end
-
-  assign sldu_operand_target_fu_d = sldu_operand_target_fu_i;
-
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni)
-      sldu_operand_target_fu_q <= target_fu_e'(1'b0);
-    else
-      sldu_operand_target_fu_q <= sldu_operand_target_fu_d;
+  for (genvar lane = 0; lane < NrLanes; lane++) begin : gen_direct_operands
+    assign direct_operand_valid[lane] = sldu_operand_queue_valid_i[lane] &&
+                                       sldu_operand_target_fu_i[lane] == ALU_SLDU;
+    // Only the issue owner can consume an operand. In particular, the
+    // legacy spill must stay empty while a direct slide is being accepted.
+    assign sldu_operand_in_valid[lane] = !direct_active && vinsn_issue_valid_q &&
+      (vinsn_issue_q.vfu == VFU_SlideUnit ? direct_operand_valid[lane] :
+       sldu_red_operand_valid_i[lane]);
+    assign sldu_operand_ready_o[lane] = direct_active ? direct_operand_ready[lane] :
+                                       sldu_operand_in_ready[lane] && sldu_operand_in_valid[lane];
   end
 
   //////////////////////////
@@ -297,6 +279,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   logic  [NrLanes-1:0] mask_valid_d, mask_valid_q;
   logic                mask_ready_d;
   logic  [NrLanes-1:0] mask_ready_q;
+  logic slide_word_needs_mask;
 
   for (genvar l = 0; l < NrLanes; l++) begin
     stream_register #(
@@ -320,40 +303,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
 
   // Don't upset the masku with a spurious ready
-  assign mask_ready_o = mask_ready_q[0] & mask_valid_i[0] & ~vinsn_issue_q.vm & vinsn_issue_valid_q & !(vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu});
-
-  ///////////////////
-  //  NP2 Support  //
-  ///////////////////
-
-  // The SLDU only supports powers of two (p2) strides
-  // Decompose the non-power-of-two (np2) slide in multiple p2 slides
-
-  // We implement the np2 support here and fully process every input packet
-  // singularly to comply with the undisturbed policy. We cannot use the VRF
-  // as intermediate buffer; each VRF write is a commit.
-
-  typedef logic [idx_width(8*NrLanes)-1:0] stride_t;
-
-  stride_t                                  p2_stride_gen_stride_d;
-  logic                                     p2_stride_gen_valid_d;
-  logic                                     p2_stride_gen_update_d;
-  logic [idx_width(idx_width(8*NrLanes)):0] p2_stride_gen_popc_q;
-  stride_t                                  p2_stride_gen_stride_q;
-  logic                                     p2_stride_gen_valid_q;
-
-  p2_stride_gen #(
-    .NrLanes (NrLanes)
-  ) i_p2_stride_gen (
-    .clk_i       (clk_i                 ),
-    .rst_ni      (rst_ni                ),
-    .stride_i    (p2_stride_gen_stride_d),
-    .valid_i     (p2_stride_gen_valid_d ),
-    .update_i    (p2_stride_gen_update_d),
-    .popc_o      (p2_stride_gen_popc_q  ),
-    .stride_p2_o (p2_stride_gen_stride_q),
-    .valid_o     (p2_stride_gen_valid_q )
-  );
+  assign mask_ready_o = direct_active ? direct_mask_ready : mask_ready_q[0] & mask_valid_i[0] & ~vinsn_issue_q.vm & vinsn_issue_valid_q & !(vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu});
 
   //////////////////
   //  Reductions  //
@@ -395,29 +345,17 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   //  SLDU DataPath  //
   /////////////////////
 
-  // Input/output non-flat operands
-  elen_t [NrLanes-1:0] sld_op_src;
   elen_t [NrLanes-1:0] sld_op_dst;
 
-  // Input and output eew for reshuffling
-  rvv_pkg::vew_e sld_eew_src;
-  rvv_pkg::vew_e sld_eew_dst;
-
-  // 0: slidedown, 1: slideup
-  logic sld_dir;
-
-  // The SLDU slides by powers of two
-  logic [idx_width(4*NrLanes):0] sld_slamt;
-
   sldu_op_dp #(
-    .NrLanes  (NrLanes    )
+    .NrLanes(NrLanes)
   ) i_sldu_op_dp (
-    .op_i     (sld_op_src ),
-    .slamt_i  (sld_slamt  ),
-    .eew_src_i(sld_eew_src),
-    .eew_dst_i(sld_eew_dst),
-    .dir_i    (sld_dir    ),
-    .op_o     (sld_op_dst )
+    .op_i              (sldu_operand),
+    .sew_i             (vinsn_issue_q.vtype.vsew),
+    .slide_up_i        (vinsn_issue_q.op == VSLIDEUP),
+    .reduction_i       (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu}),
+    .reduction_stride_i(red_stride_cnt_q),
+    .op_o              (sld_op_dst)
   );
 
   //////////////////
@@ -431,17 +369,11 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   pe_resp_t pe_resp;
 
   // State of the slide FSM
-  typedef enum logic [3:0] {
+  typedef enum logic [1:0] {
     SLIDE_IDLE,
     SLIDE_RUN,
-    SLIDE_RUN_VSLIDE1UP_FIRST_WORD,
     SLIDE_RUN_OSUM,
-    SLIDE_WAIT_OSUM,
-    SLIDE_NP2_SETUP,
-    SLIDE_NP2_RUN,
-    SLIDE_NP2_COMMIT,
-    SLIDE_NP2_WAIT,
-    SLIDE_LATENCY
+    SLIDE_WAIT_OSUM
   } slide_state_e;
   slide_state_e state_d, state_q;
 
@@ -452,6 +384,9 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   logic   [idx_width(NrLanes*StrbWidth):0] in_pnt_d, in_pnt_q;
   logic   [idx_width(NrLanes*StrbWidth):0] out_pnt_d, out_pnt_q;
   vaddr_t                                  vrf_pnt_d, vrf_pnt_q;
+
+  assign slide_word_needs_mask = !vinsn_issue_q.vm &&
+    (vinsn_issue_q.op inside {VSLIDEUP, VSLIDEDOWN});
 
   // Remaining bytes of the current instruction in the issue phase
   vlen_t issue_cnt_d, issue_cnt_q;
@@ -473,6 +408,16 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   elen_t fifo_ring_out, fifo_ring_inp;
   logic fifo_ring_ready_inp, fifo_ring_ready_out;
   logic fifo_ring_valid_out, fifo_ring_valid_inp;
+  logic broadcast_valid_d, broadcast_valid_q;                             // Indicates 
+  // Fixed widths cover the broadcast tree for every supported cluster count.
+  num_cluster_t broadcast_cnt_d, broadcast_cnt_q;
+  num_cluster_t send_broadcast_d, send_broadcast_q;
+  logic broadcast_completed_d, broadcast_completed_q;
+  logic sldu_write_enabled;
+  logic broadcasting_d, broadcasting_q;                                   // Indicates that reduction is finished and broadcasting can run
+  assign sldu_write_enabled = !broadcasting_q && !broadcast_valid_q;
+  elen_t final_result_red_d, final_result_red_q;                          // Final result of the reduction needed for broadcasting     
+
 
   //// Stream FIFOs to handle ring data
   // Fifo to interact with input from ring
@@ -484,19 +429,77 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   id_lane_t dst_lane;
   
   assign fifo_ring_inp = sldu_ring_i.data;
-  assign fifo_ring_valid_inp = sldu_ring_valid_i; 
-  assign sldu_ring_ready_o = fifo_ring_ready_out; 
+  assign fifo_ring_valid_inp = sldu_ring_valid_i && !sldu_ring_i.is_iota && !direct_active;
+  assign iota_rx_o = vlen_cluster_t'(sldu_ring_i.data);
+  assign iota_rx_valid_o = sldu_ring_valid_i && sldu_ring_i.is_iota;
+  assign sldu_ring_ready_o = sldu_ring_i.is_iota ? iota_rx_ready_i :
+                             direct_active ? direct_rx_ready : fifo_ring_ready_out;
 
-  assign sldu_ring_o.data = fifo_ring_out;
-  assign sldu_ring_o.src_cluster = cluster_id_i;
-  assign sldu_ring_o.dst_cluster = dst_cluster;
-  assign sldu_ring_o.dst_lane = dst_lane;
-  assign sldu_ring_o.src_lane = src_lane;
+  remote_data_t slide_packet, iota_packet;
+  logic slide_tx_stalled_q, select_iota_tx, slide_tx_valid;
+  assign slide_packet = '{data: fifo_ring_out, src_cluster: cluster_id_i,
+    dst_cluster: dst_cluster, dst_lane: dst_lane, src_lane: src_lane, is_iota: 1'b0};
+  assign iota_packet = '{data: elen_t'(iota_tx_i.count), src_cluster: cluster_id_i,
+    dst_cluster: iota_tx_i.dst_cluster, is_iota: 1'b1, default: '0};
 
-  assign sldu_ring_valid_o = fifo_ring_valid_out;
-  assign fifo_ring_ready_inp = sldu_ring_ready_i;
+  // Keep an already offered slide or reduction packet selected through a stall.
+  // MASKU likewise holds an offered carry until the ring accepts it.
+  assign select_iota_tx = iota_tx_valid_i && !slide_tx_stalled_q;
+  assign slide_tx_valid = direct_active ? direct_tx_valid : fifo_ring_valid_out;
+  assign sldu_ring_o = select_iota_tx ? iota_packet : direct_active ? direct_packet : slide_packet;
+  assign sldu_ring_valid_o = select_iota_tx || slide_tx_valid;
+  assign iota_tx_ready_o = select_iota_tx && sldu_ring_ready_i;
+  assign fifo_ring_ready_inp = !direct_active && !select_iota_tx && sldu_ring_ready_i;
+  assign direct_tx_ready = direct_active && !select_iota_tx && sldu_ring_ready_i;
+  `FF(slide_tx_stalled_q, !select_iota_tx && slide_tx_valid && !sldu_ring_ready_i, 1'b0)
 
-  assign sldu_red_pending_o = (vinsn_commit.vfu inside {VFU_Alu, VFU_MFpu}) && (commit_cnt_q != '0);
+  // The sequencer uses idle to order streaming slides with the legacy ring
+  // operations. Legacy acceptance still uses queue capacity.
+  assign idle_o = !direct_active && !vinsn_issue_valid_q && !vinsn_ring_valid &&
+                  !vinsn_commit_valid && !broadcasting_q && broadcast_cnt_q == 0;
+  assign pe_req_ready_o = pe_req_i.direct_slide ? idle_o : !direct_active && !vinsn_queue_full;
+  assign direct_start = pe_req_ready_o && pe_req_valid_i && pe_req_i.direct_slide &&
+                        !vinsn_running_q[pe_req_i.id];
+
+  sldu_direct #(
+    .NrLanes(NrLanes),
+    .vaddr_t(vaddr_t)
+    ) i_direct (
+    .clk_i(clk_i),
+    .rst_ni(rst_ni),
+    .cluster_id_i(cluster_id_i),
+    .num_clusters_i(num_clusters_i),
+    .req_i(pe_req_i),
+    .start_i(direct_start),
+    .active_o(direct_active), 
+    .done_o(direct_done), 
+    .id_o(direct_id),
+    .phase_o(slide_phase_o), 
+    .phase_ack_i(slide_phase_ack_i),
+    .operand_i(sldu_operand_i), 
+    .operand_valid_i(direct_operand_valid),
+    .operand_ready_o(direct_operand_ready),
+    .tx_o(direct_packet), 
+    .tx_valid_o(direct_tx_valid), 
+    .tx_ready_i(direct_tx_ready),
+    .rx_i(sldu_ring_i), 
+    .rx_valid_i(sldu_ring_valid_i && !sldu_ring_i.is_iota),
+    .rx_ready_o(direct_rx_ready), 
+    .mask_i(mask_i),
+    .mask_valid_i(mask_valid_i),
+    .mask_ready_o(direct_mask_ready),
+    .result_valid_o(direct_result_valid), 
+    .result_addr_o(direct_result_addr),
+    .result_o(direct_result), 
+    .result_be_o(direct_result_be),
+    .result_ready_i(sldu_result_gnt_i), 
+    .result_written_i(sldu_result_final_gnt_i)
+  );
+
+  assign vfirst_idx_o = final_result_red_q;
+  assign broadcast_valid_o = pe_req_i.broadcast ? broadcasting_q : 1'b0;
+
+  assign sldu_red_pending_o = (vinsn_commit.vfu inside {VFU_Alu, VFU_MFpu}) && (commit_cnt_q != '0) || (broadcast_cnt_q != 0);
 
   elen_t [NrLanes-1:0] ring_data_prev_d, ring_data_prev_q;
   logic [NrLanes-1:0] ring_data_prev_valid_d, ring_data_prev_valid_q;
@@ -504,14 +507,14 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   logic [NrLanes-1:0] slide_data_accepted_d, slide_data_accepted_q;
   logic update_inp_op_pnt;
 
-  // Some helper signals for slide operations
-  vlen_cluster_t vl_tot, vl_rem;
+  // Tail metadata belongs to the instruction at each independent queue pointer.
+  vlen_cluster_t vl_rem_issue, vl_rem_ring, vl_rem_commit;
 
   vlen_t last_elem_byte_idx;
   logic [2:0] last_elem_offset;
 
-  id_cluster_t last_cluster_id;
-  logic [$clog2(NrLanes)-1:0] last_lane_id;
+  id_cluster_t last_cluster_id_issue, last_cluster_id_ring, last_cluster_id_commit;
+  logic [$clog2(NrLanes)-1:0] last_lane_id_ring;
 
   // For inter-cluster reductions
   logic send_data_ring, receive_data_ring;
@@ -520,25 +523,28 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   logic sld_dir_ring;
 
   logic is_edge_cluster;
-  logic is_ring_reduction;
-
+  logic is_ring_reduction, is_ring_slide;
+  logic receive_slide_packet, receive_reduction_packet;
+  logic receive_broadcast_packet;
+  
   // maximum 4 64-bit data send out of a cluster on to the ring
   vlen_t vl_cluster_d, vl_cluster_q;
-  vlen_t n_ring_out_d, n_ring_out_q, n_ring_out_init_d, n_ring_out_init_q, n_ring_in_init_d, n_ring_in_init_q;
+  vlen_t n_ring_out_d, n_ring_out_q;
   vlen_t n_ring_in_d, n_ring_in_q;
 
   logic init_queue_d, init_queue_q;
 
-  localparam int unsigned ADD_LATENCY_SLIDE = 8;
-  logic [idx_width(ADD_LATENCY_SLIDE):0] cnt_latency_q, cnt_latency_d;
-  logic use_latency_q, use_latency_d;
   vlen_t eff_stride_d, eff_stride_q;
 
   // Logic to decide whether to stall receiving packets from the ring
   logic ring_ready_to_receive;
+  logic receive_ring_packet;
+  logic finish_without_ring_packet;
 
   // Logic to ensure reductions for clusters wait for the ring to complete previous reductions
   logic sldu_wait_d, sldu_wait_q;
+
+  logic finish_last_result;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin : proc_ring
     if(~rst_ni) begin
@@ -551,15 +557,17 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       vl_cluster_q           <= '0;
       init_queue_q           <= 1'b1;
       src_lane_q             <= '0;
-      cnt_latency_q          <= ADD_LATENCY_SLIDE;
-      use_latency_q              <= 1'b0;
-      n_ring_out_init_q      <= '0;
-      n_ring_in_init_q       <= '0;
       eff_stride_q           <= '0;
       slide_data_accepted_q  <= '0;
       cluster_red_limit_q    <= '0;
       inter_cluser_issue_limit_q <= '0;
       sldu_wait_q            <= 1'b0;
+      broadcast_valid_q      <= '0;
+      broadcast_cnt_q        <= '0;
+      send_broadcast_q       <= '0;
+      broadcasting_q         <= '0;
+      broadcast_completed_q  <= 1'b0;
+      final_result_red_q     <= '0;
     end else begin
       ring_data_prev_q       <= ring_data_prev_d;
       ring_data_prev_valid_q <= ring_data_prev_valid_d;
@@ -570,15 +578,17 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       vl_cluster_q           <= vl_cluster_d;
       init_queue_q           <= init_queue_d;  
       src_lane_q             <= src_lane_d;
-      cnt_latency_q          <= cnt_latency_d;
-      use_latency_q              <= use_latency_d;
-      n_ring_out_init_q      <= n_ring_out_init_d;
-      n_ring_in_init_q       <= n_ring_in_init_d;
       eff_stride_q           <= eff_stride_d;
       slide_data_accepted_q  <= slide_data_accepted_d;
       cluster_red_limit_q    <= cluster_red_limit_d;
       inter_cluser_issue_limit_q <= inter_cluser_issue_limit_d;
       sldu_wait_q            <= sldu_wait_d;
+      broadcast_valid_q      <= broadcast_valid_d;
+      broadcast_cnt_q        <= broadcast_cnt_d;
+      send_broadcast_q       <= send_broadcast_d;
+      broadcasting_q         <= broadcasting_d;
+      broadcast_completed_q  <= broadcast_completed_d;
+      final_result_red_q     <= final_result_red_d;   
     end
   end
   
@@ -592,6 +602,10 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     out_pnt_d     = out_pnt_q;
     vrf_pnt_d     = vrf_pnt_q;
     state_d       = state_q;
+    broadcast_valid_d        = broadcast_valid_q;
+    broadcast_cnt_d          = broadcast_cnt_q;
+    send_broadcast_d         = send_broadcast_q;
+    final_result_red_d       = final_result_red_q;
 
     result_queue_d           = result_queue_q;
     result_queue_valid_d     = result_queue_valid_q;
@@ -615,31 +629,9 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     mask_ready_d       = 1'b0;
     sldu_operand_ready = '0;
 
-
     red_stride_cnt_d = red_stride_cnt_q;
 
-    p2_stride_gen_stride_d = '0;
-    p2_stride_gen_valid_d  = 1'b0;
-    p2_stride_gen_update_d = 1'b0;
-
-    np2_loop_mux_sel_d    = np2_loop_mux_sel_q;
-    slide_np2_buf_valid_d = slide_np2_buf_valid_q;
-
     red_stride_cnt_d_wide = {red_stride_cnt_q, red_stride_cnt_q[idx_width(NrLanes)-1]};
-
-    // Inform the main sequencer if we are idle
-    pe_req_ready_o = !vinsn_queue_full;
-
-    // Slide Unit DP
-    sld_op_src  = sldu_operand;
-    sld_eew_src = (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu})
-                ? vinsn_issue_q.vtype.vsew
-                : vinsn_issue_q.eew_vs2;
-    sld_eew_dst = vinsn_issue_q.vtype.vsew;
-    sld_dir     = (vinsn_issue_q.op == VSLIDEUP) || (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu});
-    sld_slamt   = (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu})
-                ? red_stride_cnt_q
-                : stride_t'(eff_stride_d >> vinsn_issue_q.vtype.vsew);
 
     // Ring Interconnect states
     sld_dir_ring = (vinsn_issue_q.op == VSLIDEDOWN) ? 1'b0 : 1'b1;
@@ -667,42 +659,56 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     dst_lane = '0;
     src_lane = '0;
 
-    sldu_operand_ref_ready = '0;
     vl_cluster_d = vl_cluster_q;
     
     init_queue_d = init_queue_q;
     src_lane_d = src_lane_q;
-    
-    cnt_latency_d = cnt_latency_q;
-    use_latency_d = use_latency_q;
-
-    n_ring_out_init_d = n_ring_out_init_q;
-    n_ring_in_init_d = n_ring_in_init_q;
-    
     eff_stride_d = eff_stride_q;
 
     send_data_ring = 1'b0;
     receive_data_ring = 1'b0;
 
-    sldu_red_completed_o = 1'b0;
+    offset = '0;
+
+    sldu_red_completed_o = broadcast_completed_q;
+    broadcast_completed_d = 1'b0;
     sldu_wait_d = sldu_wait_q ? ~sldu_completed_sync_i : 1'b0;
 
-    // Some helper signals to handle sliding logic
-    vl_tot = vinsn_ring.vl_cluster;
-    // If no more ring packets to receive and reductions in progress use the issue stage of request to know the vector length
-    if (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu} && vinsn_issue_valid_q) begin
-      vl_tot = vinsn_issue_q.vl_cluster;
-    end
-    vl_rem = vl_tot & ((1 << num_clusters_i << $clog2(NrLanes)) - 1);
-
-    // Find where the cluster/lane and the offset scalar op has to be written for slidedown operations
-    // Or which is the last cluster participating in the reductions
-    if (vl_rem == 0) begin
-      last_cluster_id = max_cluster_id;
-      last_lane_id = NrLanes - 1;
+    // Issue-side packet counts and routing use the instruction being issued.
+    vl_rem_issue = vinsn_issue_q.vl_cluster & (tot_lanes - 1);
+    if (vl_rem_issue == 0) begin
+      last_cluster_id_issue = max_cluster_id;
     end else begin
-      last_cluster_id = (vl_rem-1) >> $clog2(NrLanes);
-      last_lane_id = (vl_rem-1) & (NrLanes-1);
+      last_cluster_id_issue = (vl_rem_issue-1) >> $clog2(NrLanes);
+    end
+
+    // Ring-side scalar insertion follows the instruction receiving the packet.
+    vl_rem_ring = vinsn_ring.vl_cluster & (tot_lanes - 1);
+    if (vl_rem_ring == 0) begin
+      last_cluster_id_ring = max_cluster_id;
+      last_lane_id_ring = NrLanes - 1;
+    end else begin
+      last_cluster_id_ring = (vl_rem_ring-1) >> $clog2(NrLanes);
+      last_lane_id_ring = (vl_rem_ring-1) & (NrLanes-1);
+    end
+
+    // Broadcast initialization uses the instruction whose final result retires.
+    vl_rem_commit = vinsn_commit.vl_cluster & (tot_lanes - 1);
+    if (vl_rem_commit == 0) begin
+      last_cluster_id_commit = max_cluster_id;
+    end else begin
+      last_cluster_id_commit = (vl_rem_commit-1) >> $clog2(NrLanes);
+    end
+
+    if (sldu_completed_sync_i && (broadcasting_q == 0) && broadcast_cnt_q != 0) begin
+      broadcasting_d    = 1'b1;
+      broadcast_valid_d = 1'b1;
+    end else if (sldu_completed_sync_i && broadcasting_q) begin
+      broadcasting_d    = 1'b0;
+      broadcast_valid_d = 1'b0;
+      send_broadcast_d  = 1'b0;
+    end else begin
+      broadcasting_d = broadcasting_q;
     end
 
     /////////////////
@@ -714,17 +720,15 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         // To check if ara's in sync to avoid data getting lost in the ring.
         // E.g. for slideup -> slidedown instr., ring direction changes
         // and so if all ring packets not handled properly, it stalls.
-        automatic logic inSync = vinsn_issue_valid_q && 
-                                   (vinsn_queue_q.issue_pnt == vinsn_queue_q.ring_pnt) && !sldu_wait_q;
-        // if (vinsn_issue_valid_q) begin
+        automatic logic inSync = vinsn_issue_valid_q &&
+          (vinsn_queue_q.issue_pnt == vinsn_queue_q.ring_pnt) &&
+          (!(vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu}) || !sldu_wait_q);
         if (inSync) begin
-          state_d   = vinsn_issue_q.is_stride_np2 ? SLIDE_NP2_SETUP : SLIDE_RUN;
+          state_d   = SLIDE_RUN;
           vrf_pnt_d = '0;
 
           unique case (vinsn_issue_q.op)
             VSLIDEUP: begin
-              automatic int cluster_strides = vinsn_issue_q.stride >> $clog2(8*NrLanes);
-              automatic vlen_t stride = (vinsn_issue_q.stride >> int'(vinsn_issue_q.vtype.vsew));
               automatic vlen_t eff_stride;
               
               // Supporting only slides by 1 for now.
@@ -736,39 +740,29 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               vrf_pnt_d = vinsn_issue_q.stride >> ($clog2(8*NrLanes) + num_clusters_i);
               src_lane_d = '0;
               
-              // If the stride is more than 4 but not multiple of 4
-              // Then we have 2 adjacent clusters sending packets to the same destination cluster
-              // In this scenario, the closest cluster can send the next transaction quicker reaching the destination before the previous data 
-              // from the farther cluster reaches the destination.
-              // This should be avoided. The simple solution is to wait for a few clocks before sending the next set of packets.
-              if ((stride > NrLanes) && (stride[1:0]!=0))
-                use_latency_d = 1'b1;
-
-              eff_stride = vinsn_issue_q.stride - (vrf_pnt_d * ((8 * NrLanes) << num_clusters_i));
-              n_ring_out_d = eff_stride >> vinsn_issue_q.vtype.vsew;
-              n_ring_out_d = (n_ring_out_d > NrLanes) ? NrLanes : n_ring_out_d;
-              n_ring_out_init_d = n_ring_out_d;
+              eff_stride = vinsn_issue_q.stride - (vrf_pnt_d * (ELENB * tot_lanes));
               eff_stride_d = eff_stride;
-
+              
+              n_ring_out_d = eff_stride == 0 ? '0 :
+                slideup_ring_packets(slide_issue_shape_q, vinsn_issue_q.vtype.vsew,
+                                     cluster_id_i == last_cluster_id_issue);
+   
               // Initialize counters
               issue_cnt_d = vinsn_issue_q.vl << int'(vinsn_issue_q.vtype.vsew);
 
               // Initialize be-enable-generation ancillary signals
               output_limit_d = issue_cnt_d;  
 
-              // Go to SLIDE_RUN_VSLIDE1UP_FIRST_WORD if this is a vslide1up instruction
-              if (vinsn_issue_q.use_scalar_op)
-                state_d = SLIDE_RUN_VSLIDE1UP_FIRST_WORD;
             end
             VSLIDEDOWN: begin
               automatic vlen_t cluster_strides = vinsn_issue_q.stride >> ($clog2(8*NrLanes) + num_clusters_i);
-              automatic vlen_t eff_stride = vinsn_issue_q.stride - (cluster_strides * ((8 * NrLanes) << num_clusters_i));
+              automatic vlen_t eff_stride = vinsn_issue_q.stride - (cluster_strides * (ELENB * tot_lanes));
               automatic vlen_t eff_elem_stride = (eff_stride>> int'(vinsn_issue_q.vtype.vsew));
               
               // Supporting only slides by 1 for now.
               
               // vslidedown starts reading the source operand from the slide offset
-              in_pnt_d  = 0; // vinsn_issue_q.stride[idx_width(8*NrLanes)-1:0];
+              in_pnt_d  = 0;
               // vslidedown starts writing the destination vector at its beginning
               out_pnt_d = '0;
 
@@ -781,11 +775,13 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               src_lane_d = '0;
               vrf_pnt_d = '0;
 
-              if ((eff_elem_stride > NrLanes) && (eff_elem_stride[1:0]!=0))
-                use_latency_d = 1'b1;
-
-              n_ring_out_d = eff_elem_stride > NrLanes ? NrLanes : eff_elem_stride;
-              n_ring_out_init_d = n_ring_out_d;
+              if (eff_elem_stride == 0) begin
+                n_ring_out_d = 0;
+              end else begin
+                n_ring_out_d = trim_slide_packets(slide_issue_shape_q.rows,
+                  cluster_id_i == 0 && (vinsn_issue_q.vtype.vsew == EW64 ||
+                                        vinsn_issue_q.vl_cluster <= tot_lanes));
+              end   
 
               eff_stride_d = eff_stride;
 
@@ -817,6 +813,13 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               issue_cnt_d  = NrLanes * ($clog2(NrLanes) + cluster_reduction_rx_cnt_init(cluster_id_i)) << EW64;
               inter_cluser_issue_limit_d = NrLanes * cluster_reduction_rx_cnt_init(cluster_id_i) << EW64;
 
+              // Reserve exactly the sends owned by this cluster in the
+              // broadcast tree, including partially participating rounds.
+              if (vinsn_issue_q.broadcast) begin
+                issue_cnt_d += (NrLanes * broadcast_sends(cluster_id_i, last_cluster_id_issue)) << EW64;
+                inter_cluser_issue_limit_d += (NrLanes * broadcast_sends(cluster_id_i, last_cluster_id_issue)) << EW64;
+              end
+
               // Handle edge cases when all clusters don't participate
               // The last participating cluster has to do the reductions
               if (vinsn_issue_q.vl_cluster <= ((cluster_id_i+1) * NrLanes)) begin
@@ -831,10 +834,13 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         end
       end
 
-      SLIDE_RUN, SLIDE_RUN_VSLIDE1UP_FIRST_WORD, SLIDE_NP2_COMMIT: begin
+      SLIDE_RUN: begin
         // Are we ready?
-        // During a reduction (vinsn_issue_q.vfu == VFU_Alu/VFU_MFPU) don't wait for mask bits
-        if (&sldu_operand_valid && !result_queue_full && (vinsn_issue_q.vm || vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu} || (|mask_valid_q)))
+        if ((broadcasting_q ? (broadcast_cnt_q != 0 &&
+            (broadcast_cnt_q < send_broadcast_q || cluster_id_i == 0)) : &sldu_operand_valid) && !result_queue_full && (!slide_word_needs_mask || (|mask_valid_q)) &&
+            (!(vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu}) || result_queue_empty) &&
+            (!vinsn_issue_q.broadcast || cluster_red_cnt_q != 0 ||
+             issue_cnt_q > inter_cluser_issue_limit_q || broadcasting_q))
         begin
         
           // Build the sequential byte-output-enable
@@ -844,25 +850,23 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
           // Shuffle the output enable
           for (int unsigned b = 0; b < 8*NrLanes; b++)
-            out_en_flat[shuffle_index(b, NrLanes, vinsn_issue_q.vtype.vsew)] = out_en_seq[b];
+            out_en_flat[shuffle_index_runtime(b, NrLanes, vinsn_issue_q.vtype.vsew)] = out_en_seq[b];
 
           // Mask the output enable with the mask vector
           out_en = out_en_flat & ({8*NrLanes{vinsn_issue_q.vm | (vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu})}} | mask_q);
 
           // Write in the correct bytes
           if (init_queue_q) begin
-            // To initialize the queue only once with the local shifted data
-            // The ring data is written later on top of the initialized data
-            for (int lane = 0; lane < NrLanes; lane++)
-              for (int b = 0; b < 8; b++)
-                if (out_en[lane][b]) begin
-                  result_queue_d[result_queue_write_pnt_q][lane].wdata[8*b +: 8] = sld_op_dst[lane][8*b +: 8];
-                  result_queue_d[result_queue_write_pnt_q][lane].be[b]           = 1'b1;
-                end else begin
-                  // Unchanged policy
-                  result_queue_d[result_queue_write_pnt_q][lane].wdata[8*b +: 8] = sldu_operand_ref[lane][8*b +: 8];
-                  result_queue_d[result_queue_write_pnt_q][lane].be[b]           = 1'b0;
-                end
+            // Initialize the local data before the ring merges into this entry.
+            // A later slide step may reuse bytes that the mask disables for writeback.
+            for (int lane = 0; lane < NrLanes; lane++) begin
+              result_queue_d[result_queue_write_pnt_q][lane].be = out_en[lane];
+              for (int b = 0; b < ELENB; b++) begin
+                result_queue_d[result_queue_write_pnt_q][lane].wdata[8*b +: 8] =
+                  out_en_flat[lane * ELENB + b] ? sld_op_dst[lane][8*b +: 8] :
+                                                 sldu_operand[lane][8*b +: 8];
+              end
+            end
             init_queue_d = 1'b0;
           end
 
@@ -877,53 +881,47 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
           // Also decide whether to use the ring or not for reductions.
           if (vinsn_issue_q.op inside {VSLIDEUP, VSLIDEDOWN}) begin
             
-            if (n_ring_out_d) begin 
+            if (n_ring_out_q != 0 &&
+                !((vinsn_issue_q.op == VSLIDEDOWN) && (cluster_id_i == 0) &&
+                  (vinsn_issue_q.vtype.vsew == EW64) && (vrf_pnt_q == 0))) begin
               // Slide operation
               if (vinsn_issue_q.op==VSLIDEDOWN) begin
                 automatic int dstlane = (NrLanes*cluster_id_i) + src_lane_d - (eff_stride_d >> int'(vinsn_issue_q.vtype.vsew));
                 if (dstlane < 0)
-                  dstlane += total_lanes;
+                  dstlane += tot_lanes;
                 dst_cluster = dstlane / NrLanes;
-                if (dst_cluster > last_cluster_id && vinsn_issue_q.vl_cluster <= total_lanes)
-                  dst_cluster = last_cluster_id;
+                if (dst_cluster > last_cluster_id_issue && vinsn_issue_q.vl_cluster <= tot_lanes)
+                  dst_cluster = last_cluster_id_issue;
                 dst_lane = dstlane[$clog2(NrLanes)-1:0];
                 src_lane = src_lane_q;
               end else begin
-                automatic int srclane = NrLanes - n_ring_out_q;
+                automatic int srclane = NrLanes - 1;//n_ring_out_q;
                 automatic int dstlane = (NrLanes*cluster_id_i) + srclane + (eff_stride_d >> int'(vinsn_issue_q.vtype.vsew));
                 src_lane = srclane;
-                if (dstlane < total_lanes)
+                if (dstlane < tot_lanes)
                   dst_cluster = dstlane / NrLanes;
                 else
-                  dst_cluster = (dstlane - total_lanes) / NrLanes;
-                if (dst_cluster > last_cluster_id && vinsn_issue_q.vl_cluster <= total_lanes)
+                  dst_cluster = (dstlane - tot_lanes) / NrLanes;
+                if (dst_cluster > last_cluster_id_issue && vinsn_issue_q.vl_cluster <= tot_lanes)
                   dst_cluster = '0;
                 dst_lane = dstlane[$clog2(NrLanes)-1:0];
               end
 
-              fifo_ring_out = sldu_operand_ref[src_lane];
+              fifo_ring_out = sldu_operand[src_lane];
               fifo_ring_valid_out = 1'b1;
-
               if (fifo_ring_ready_inp) begin
                 n_ring_out_d = n_ring_out_q - 1;
-                // If this was the last packet to be send on the ring, update pointer
-                update_inp_op_pnt = (n_ring_out_q == 1) ? 1'b1 : 1'b0;
+                update_inp_op_pnt = 1'b1;
                 src_lane_d = src_lane_q + 1;
               end
-            end
-
-            if (n_ring_in_q == 0) begin
+            end else begin
               update_inp_op_pnt = 1'b1;
-              slide_result_valid = 1'b1;
             end
 
-            // Assertion: update_inp_op_pnt should be 1 only with valid handshake or when done receiving
-            `ifndef VERILATOR
-            `ifndef TARGET_SYNTHESIS
-            assert(~update_inp_op_pnt | (n_ring_out_q ? (fifo_ring_valid_out & fifo_ring_ready_inp) : (n_ring_in_q == 0)))
-              else $error("update_inp_op_pnt set without valid handshake on FIFO for SLIDE operations");
-            `endif
-            `endif
+            // Keep the buffered word until its outgoing packet has been accepted,
+            // including words that do not need an incoming packet.
+            if (update_inp_op_pnt && n_ring_in_q == 0)
+              slide_result_valid = 1'b1;
 
           end else begin
             // Reduction operation
@@ -931,56 +929,85 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
               ///// INTER-CLUSTER REDUCTION WITH RING /////
 
+              broadcast_valid_d = 1'b0;
+
               // Now we have Inter Cluster reduction, where ring is used.
-              dst_lane = NrLanes-1;
+              if (cluster_red_cnt_q > 0) begin
+                dst_lane = NrLanes-1;
+              end else begin
+                dst_lane = 0;
+              end
 
               // Check if cluster is still participating in reduction
               // Receive data until all reduction completes
               // Then send the reduced local result with other clusters
               if (cluster_red_cnt_q > 1) begin
                 receive_data_ring = 1'b1;
-              end else begin
+              end else if (cluster_red_cnt_q == 1 || (cluster_red_cnt_q == 0 && broadcast_cnt_q < send_broadcast_q && cluster_id_i != 0) || (cluster_id_i == 0)) begin
                 send_data_ring = 1'b1;
+              end else begin
+                receive_data_ring = 1'b1;      
               end
 
               if (send_data_ring) begin
                 
                 ///// SEND DATA ON RING FOR REDUCTION /////
 
-                fifo_ring_out = sldu_operand[NrLanes-1];
-                fifo_ring_valid_out = 1'b1;
-                
-                // Find the next cluster to reduce with
-                dst_cluster = cluster_id_i + (1 << (cluster_red_limit_d-1));
+                if (cluster_red_cnt_q > 0) begin
+                  fifo_ring_out = sldu_operand[NrLanes-1];
+                  fifo_ring_valid_out = 1'b1;
+                  
+                  // Find the next cluster to reduce with
+                  dst_cluster = cluster_id_i + (1 << (cluster_red_limit_d-1));
 
-                // Handle small vl
-                if ((dst_cluster > last_cluster_id) && (vinsn_issue_q.vl_cluster <= total_lanes)) begin
-                  dst_cluster = last_cluster_id;
+                  // Handle small vl
+                  if ((dst_cluster > last_cluster_id_issue) && (vinsn_issue_q.vl_cluster <= tot_lanes)) begin
+                    dst_cluster = last_cluster_id_issue;
+                  end
+
+                  // Ensure within max cluster id
+                  if (dst_cluster > max_cluster_id) begin
+                    dst_cluster = 0;
+                  end
+
+                  // Also if this cluster is already the last one, send to cluster0
+                  if ((cluster_id_i == last_cluster_id_issue) && (vinsn_issue_q.vl_cluster <= (cluster_id_i+1)*NrLanes)) begin
+                    dst_cluster = 0;
+                  end
+                end else begin 
+                  fifo_ring_out = final_result_red_q;
+                  fifo_ring_valid_out = 1'b1;
+                  
+                  if (cluster_id_i != last_cluster_id_issue) begin
+                    dst_cluster = cluster_id_i + (1 << (broadcast_cnt_q - 1));
+                  end else begin
+                    dst_cluster = 0;
+                  end
                 end
 
-                // Ensure within max cluster id
-                if (dst_cluster > max_cluster_id) begin
-                  dst_cluster = 0;
-                end
-
-                // Also if this cluster is already the last one, send to cluster0
-                if ((cluster_id_i == last_cluster_id) && (vl_tot <= (cluster_id_i+1)*NrLanes)) begin
-                  dst_cluster = 0;
-                end
 
                 if (fifo_ring_ready_inp) begin
                   update_inp_op_pnt = 1'b1;
-                  cluster_red_cnt_d = cluster_red_cnt_q - 1;
+
+                  if (cluster_red_cnt_q == 0) begin
+                    broadcast_cnt_d = broadcast_cnt_q - 1;
+                    if (broadcasting_q && broadcast_cnt_q == 1) begin
+                      broadcast_completed_d = 1'b1;
+                      sldu_wait_d = 1'b1;
+                    end
+                  end else begin
+                    cluster_red_cnt_d = cluster_red_cnt_q - 1;
+                  end
                   `ifndef VERILATOR
                   `ifndef TARGET_SYNTHESIS
-                  assert (cluster_red_cnt_q == 1) else $error("cluster_red_cnt_q should not be 0 when sending data on the ring for reduction");
+                  assert (cluster_red_cnt_q >= 1 || broadcast_cnt_q >= 1) else $error("cluster_red_cnt_q and broad_cast_cnt_q should not both be 0 when sending data on the ring for reduction or broadcasting");
                   `endif
                   `endif
                 end
               end else if (receive_data_ring) begin
                 
                 ///// RECEIVE DATA FROM RING FOR REDUCTION /////
-                
+
                 update_inp_op_pnt = 1'b1;
 
               end else begin
@@ -1017,25 +1044,17 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
             end
           end
 
-          // In Jump to SLIDE_RUN if stride is P2
-          if (state_q != SLIDE_NP2_COMMIT)
-            state_d = SLIDE_RUN;
-
           // Read a full word from the VRF or finished the instruction
           if (in_pnt_d == NrLanes * 8) begin
             // Reset the pointer and ask for a new operand
             in_pnt_d           = '0;
-            sldu_operand_ready = '1;
-            sldu_operand_ref_ready = '1;
+            sldu_operand_ready = {NrLanes{!broadcasting_q}};
             
             // Left-rotate the logarithmic counter. Hacky way to write it, but it's to
             // deal with the 2-lanes design without complaints from Verilator...
             // wide signal to please the tool
             red_stride_cnt_d_wide = {red_stride_cnt_q, red_stride_cnt_q[idx_width(NrLanes)-1]};
             red_stride_cnt_d      = red_stride_cnt_d_wide[idx_width(NrLanes)-1:0];
-
-            // Reset the input data mux
-            np2_loop_mux_sel_d = NP2_EXT_SEL;
 
           end
 
@@ -1044,10 +1063,9 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
             // Reset the pointer
             out_pnt_d = vinsn_issue_q.vfu inside {VFU_Alu, VFU_MFpu} ? {'0, red_stride_cnt_d, 3'b0} : '0;
             // We used all the bits of the mask
-            if (vinsn_issue_q.op inside {VSLIDEUP, VSLIDEDOWN})
-              mask_ready_d = !vinsn_issue_q.vm;
+            mask_ready_d = slide_word_needs_mask;
 
-            // Increment VRF address
+            // Increment VRF 
             vrf_pnt_d = vrf_pnt_q + 1;
 
             init_queue_d = 1'b1;
@@ -1062,20 +1080,8 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               `endif
               `endif
             end
-            
-            // For the last issue only lesser packets need to be send
-            n_ring_out_d = n_ring_out_init_d;
 
             src_lane_d = '0;
-
-            // Go to an intermediate state
-            if (state_q == SLIDE_NP2_COMMIT) begin
-              // Jump to NP2 setup again
-              state_d = SLIDE_NP2_SETUP;
-            end
-
-            if (use_latency_q)
-              state_d = SLIDE_LATENCY;
 
             if (issue_cnt_q <= 8*NrLanes) begin
                 // Assertion: issue_cnt_q should not be 0 at this point
@@ -1107,23 +1113,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
                 result_queue_write_pnt_d = '0;
             end
           end
-
         end
-        if (state_q == SLIDE_NP2_COMMIT)
-          if (slide_np2_buf_valid_q && sldu_operand_ready_q[0])
-            // Reset the buffer-valid if the buffer is read, by default
-            slide_np2_buf_valid_d = 1'b0;
-
-      end
-      SLIDE_LATENCY: begin
-        if (cnt_latency_q) begin
-          cnt_latency_d = cnt_latency_q - 1;
-        end else begin
-          cnt_latency_d = ADD_LATENCY_SLIDE;
-          state_d = vinsn_issue_q.is_stride_np2 ? SLIDE_NP2_SETUP : SLIDE_RUN;
-        end
-        if (sldu_operand_queue_valid_i[0])
-          np2_loop_mux_sel_d = NP2_LOOP_SEL;
       end
       SLIDE_RUN_OSUM: begin
         // Short Note: For ordered sum reduction instruction, only one lane has a valid data, and it is sent to the next lane
@@ -1163,55 +1153,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         commit_cnt_d = 1'b0;
         state_d      = SLIDE_IDLE;
       end
-      SLIDE_NP2_SETUP: begin
-        // Prepare the write pointer
-        result_queue_write_pnt_d = NP2_BUFFER_PNT;
-        // Prepare the read pointer
-        result_queue_read_pnt_d = NP2_RESULT_PNT;
-        // Setup the mux sel as soon as we get one operand
-        if (sldu_operand_queue_valid_i[0])
-          np2_loop_mux_sel_d = NP2_LOOP_SEL;
-        // Setup the p2-stride generator
-        p2_stride_gen_stride_d = stride_t'(eff_stride_d >> vinsn_issue_q.vtype.vsew); // stride_t'(vinsn_issue_q.stride >> vinsn_issue_q.vtype.vsew);
-        p2_stride_gen_stride_d = {'0, p2_stride_gen_stride_d[$clog2(NrLanes)-1:0]}; // Maximum slide amount of only to NrLanes-1
-        p2_stride_gen_valid_d  = 1'b1;
-        // Start processing the first VRF chunk as soon as the result queue is completely empty
-        if (np2_loop_mux_sel_q == NP2_LOOP_SEL && result_queue_empty) begin
-          state_d = SLIDE_NP2_RUN;
-        end
-      end
-      SLIDE_NP2_RUN: begin
-        // Reset the buffer-valid if the buffer is read, by default
-        if (slide_np2_buf_valid_q && sldu_operand_ready_q[0])
-          slide_np2_buf_valid_d = 1'b0;
-        // Setup the current p2 stride
-        sld_slamt = p2_stride_gen_stride_q;
-        // Slide the operands as soon as valid
-        if (&sldu_operand_valid) begin
-          for (int unsigned l = 0; l < NrLanes; l++)
-            result_queue_d[result_queue_write_pnt_q][l].wdata = sld_op_dst[l];
-          slide_np2_buf_valid_d = 1'b1;
-          // Operands correctly read
-          sldu_operand_ready     = '1;
-          // Update the p2 stride
-          p2_stride_gen_update_d = 1'b1;
-          // Commit the final result
-          if (p2_stride_gen_popc_q == {'0, 1'b1} && result_queue_empty) begin
-            state_d = SLIDE_NP2_COMMIT;
-            // Prepare the write pointer
-            result_queue_write_pnt_d = NP2_RESULT_PNT;
-            // Ring data should also update to this pointer
-            result_queue_write_pnt_ring_d = NP2_RESULT_PNT;
-          end
-        end
-      end
-      SLIDE_NP2_WAIT: begin
-        if (result_queue_empty) begin
-          result_queue_read_pnt_d  = NP2_RESULT_PNT;
-          result_queue_write_pnt_d = NP2_RESULT_PNT;
-          state_d = SLIDE_NP2_COMMIT;
-        end
-      end
       default:;
     endcase
 
@@ -1220,12 +1161,22 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     //////////////////////////////////
 
     for (int lane = 0; lane < NrLanes; lane++) begin: result_write
-      sldu_result_req_o[lane]   = result_queue_valid_q[result_queue_read_pnt_q][lane] & (~(vinsn_commit.vfu inside {VFU_Alu, VFU_MFpu}));
-      sldu_red_valid_o[lane]    = result_queue_valid_q[result_queue_read_pnt_q][lane] & (vinsn_commit.vfu inside {VFU_Alu, VFU_MFpu});
-      sldu_result_addr_o[lane]  = result_queue_q[result_queue_read_pnt_q][lane].addr;
-      sldu_result_id_o[lane]    = result_queue_q[result_queue_read_pnt_q][lane].id;
-      sldu_result_wdata_o[lane] = result_queue_q[result_queue_read_pnt_q][lane].wdata;
-      sldu_result_be_o[lane]    = result_queue_q[result_queue_read_pnt_q][lane].be;
+      sldu_red_valid_o[lane]    = (result_queue_valid_q[result_queue_read_pnt_q][lane] & (vinsn_commit.vfu inside {VFU_Alu, VFU_MFpu}));
+      if (sldu_write_enabled) begin
+        sldu_result_req_o[lane]   = result_queue_valid_q[result_queue_read_pnt_q][lane] & (~(vinsn_commit.vfu inside {VFU_Alu, VFU_MFpu}));
+        sldu_result_addr_o[lane]  = result_queue_q[result_queue_read_pnt_q][lane].addr;
+        sldu_result_id_o[lane]    = result_queue_q[result_queue_read_pnt_q][lane].id;
+        sldu_result_wdata_o[lane] = result_queue_q[result_queue_read_pnt_q][lane].wdata;
+
+        sldu_result_be_o[lane] = result_queue_q[result_queue_read_pnt_q][lane].be;
+      end else begin
+        sldu_result_req_o[lane]   = '0;
+        sldu_result_addr_o[lane]  = '0;
+        sldu_result_id_o[lane]    = '0;
+        sldu_result_wdata_o[lane] = '0;
+        sldu_result_be_o[lane]    = '0;
+      end
+
 
       // Update the final gnt vector
       result_final_gnt_d[lane] |= sldu_result_final_gnt_i[lane];
@@ -1264,15 +1215,25 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
         if (commit_cnt_q <= (NrLanes * 8)) begin
           commit_cnt_d = '0;
 
+          // Broadcasting works in the following way with e.g. 8 clusters:
+          // Step 1: 0 -> 4
+          // Step 2: 0 -> 2, 4 -> 6
+          // Step 3: 0 -> 1, 2 -> 3, 4 -> 5, 6 -> 7
+
           // Signal functional units that reduction has completed
           if (vinsn_commit.vfu inside {VFU_Alu, VFU_MFpu}) begin
             sldu_red_completed_o = 1'b1;
+            if (send_broadcast_q == 0 && vinsn_commit.broadcast) begin
+
+              broadcast_cnt_d = num_cluster_t'(broadcast_sends(cluster_id_i, last_cluster_id_commit) + (cluster_id_i != 0));
+              send_broadcast_d = broadcast_cnt_d;
+            end
             sldu_wait_d = 1'b1;
           end
 
           `ifndef VERILATOR
           `ifndef TARGET_SYNTHESIS
-          assert(commit_cnt_q != 0) 
+          assert(commit_cnt_q != 0 || broadcasting_q) 
             else $error("commit_cnt_q should not be 0 here");
           assert((vinsn_queue_q.commit_pnt == vinsn_queue_q.ring_pnt) ? (commit_cnt_q >= ring_cnt_q) : 1'b1)
             else $error("committing to VRF cannot be ahead of receiving packets on the ring for the same instruction");
@@ -1328,36 +1289,71 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
     // Check if we have a valid data from the input fifo from the ring
     // and set the ring data to the desired lane
-    // For the clusters at the edge (Cluster-0 or NrClusters-1), use the current ring data and previous ring data.
+    // For the edge clusters (zero or max_cluster_id), use current and previous ring data.
     // For the other clusters, set the input ring data to the edge lane of the current cluster.
     // If this is inter lane reduction, where ring is not needed, we just set data to valid.
     
     is_edge_cluster = (cluster_id_i == max_cluster_id && vinsn_ring.op==VSLIDEDOWN) || (cluster_id_i==0 && vinsn_ring.op==VSLIDEUP);
-    is_ring_reduction = vinsn_ring.vfu inside {VFU_Alu, VFU_MFpu};
+    is_ring_reduction = vinsn_ring.vfu inside {VFU_Alu, VFU_MFpu} && vinsn_ring_valid;
+    is_ring_slide = ((vinsn_ring.op == VSLIDEDOWN) || (vinsn_ring.op == VSLIDEUP)) && vinsn_ring_valid;
     
-    last_elem_byte_idx = shuffle_index((vinsn_ring.vl-1) << vinsn_ring.vtype.vsew, NrLanes, vinsn_ring.vtype.vsew);
+    last_elem_byte_idx = shuffle_index_runtime((vinsn_ring.vl-1) << vinsn_ring.vtype.vsew,
+                                               NrLanes, vinsn_ring.vtype.vsew);
     last_elem_offset = last_elem_byte_idx[2:0]; // Find offset within the 8B
-    
-    
-    if (vinsn_ring_valid && (vinsn_ring.vl > 0) && ((n_ring_in_q > 0) || is_ring_reduction)) begin
-      // Either we have advanced to the next instruction in issue stage
-      // Or we are in the same stage and issue counter is never ahead of the ring to ensure ring packets don't get overwritten by next sldu operand from VRF
-      ring_ready_to_receive = (vinsn_queue_d.issue_pnt != vinsn_queue_d.ring_pnt) || 
-                         ((issue_cnt_d < ( is_ring_reduction ? inter_cluser_issue_limit_d : ring_cnt_d)) && (vinsn_queue_d.issue_pnt == vinsn_queue_d.ring_pnt) && (state_d != SLIDE_IDLE));
+    finish_last_result = 1'b0;
+    receive_ring_packet = fifo_ring_valid_inp;
+    finish_without_ring_packet = !fifo_ring_valid_inp && (n_ring_in_q == 0);
 
-      if  ((result_queue_cnt_d || issue_cnt_d==0) && ring_ready_to_receive) begin
+    // An older result can occupy the queue while this slidedown word is still
+    // waiting for its local operands. Merge only after the local word is ready.
+    receive_slide_packet = result_queue_cnt_d && is_ring_slide && vinsn_ring.stride != 0 &&
+      (vinsn_ring.op != VSLIDEDOWN || vinsn_queue_d.issue_pnt != vinsn_queue_q.ring_pnt ||
+       issue_cnt_d < ring_cnt_q);
+    
+    // A reduction reserves one result entry before it waits for the ring. The
+    // ring pointer can already refer to the next instruction during the last send.
+    receive_reduction_packet = is_ring_reduction && (issue_cnt_q < inter_cluser_issue_limit_q) &&
+      (((vinsn_queue_q.issue_pnt == vinsn_queue_q.ring_pnt) && !result_queue_empty &&
+        !(|result_queue_valid_q[result_queue_write_pnt_ring_q])) ||
+       (cluster_id_i == 0 && ring_cnt_q == 8*NrLanes &&
+        (issue_cnt_q == 0 || vinsn_ring.broadcast) && result_queue_empty));
+    
+    // Broadcast packets carry the completed scalar result. They do not enter
+    // the lane reduction queue, whose instruction has already retired.
+    receive_broadcast_packet = broadcasting_q && cluster_id_i != 0 &&
+      broadcast_cnt_q == send_broadcast_q && is_ring_reduction && fifo_ring_valid_inp;
+    if (receive_broadcast_packet) begin
+      final_result_red_d = fifo_ring_inp;
+      fifo_ring_ready_out = 1'b1;
+      broadcast_cnt_d = broadcast_cnt_q - 1;
+      if (broadcast_cnt_q == 1) begin
+        broadcast_completed_d = 1'b1;
+        sldu_wait_d = 1'b1;
+      end
+    end
 
+    if (vinsn_ring_valid && (vinsn_ring.vl > 0)) begin
+
+      if (!broadcasting_q && (receive_slide_packet || receive_reduction_packet)) begin
+        // We have result after local slide waiting in the result queue for ring
+        // Don't check for reduction
         automatic elen_t scalar_op = vinsn_ring.scalar_op;
         automatic ara_op_e op = vinsn_ring.op;
         automatic vew_e sew = vinsn_ring.vtype.vsew;
-        
-        if (fifo_ring_valid_inp) begin
 
+        if (receive_ring_packet) begin
           ///// HANDLE RING PACKET /////
-
           automatic id_lane_t lane_id = sldu_ring_i.dst_lane;
-          
+
+          `ifndef VERILATOR
+          `ifndef TARGET_SYNTHESIS
+          assert (!is_ring_slide || (n_ring_in_q != '0))
+            else $error("Slide packet received with no packets remaining");
+          `endif
+          `endif
+       
           // We have a valid ring packet
+          final_result_red_d = fifo_ring_inp;
           ring_data_prev_d[lane_id] = fifo_ring_inp;
           ring_data_prev_valid_d[lane_id] = 1'b1;
 
@@ -1373,26 +1369,32 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
           
           // By default, acknowledge fifo that data has been accepted.
           fifo_ring_ready_out = 1'b1;
-          
           // For the edge cluster, We need to have the current ring packet and the previous ring packet
           if (is_edge_cluster) begin
             
             ///// SLIDES FOR EDGE CLUSTERS /////
 
-            if (ring_data_prev_valid_q[lane_id]) begin
+            if ((vinsn_ring.op == VSLIDEDOWN) && (sew == EW64)) begin
+              // SEW64 slidedown needs only the current packet
+              result_queue_d[result_queue_write_pnt_ring_q][lane_id].wdata = fifo_ring_inp;
+              n_ring_in_d = n_ring_in_q - 1;
+              slide_result_valid = 1'b1;
+
+            end else if (ring_data_prev_valid_q[lane_id]) begin
               
               // Combine previous ring data and current ring data for the edge cluster
               automatic elen_t ring_data_prev = ring_data_prev_q[lane_id];
-              result_queue_d[result_queue_write_pnt_ring_q][lane_id].wdata = merge_ring_data_slide_by_op(fifo_ring_inp, ring_data_prev, op, sew);
+              result_queue_d[result_queue_write_pnt_ring_q][lane_id].wdata = merge_ring_data_slide_by_op(fifo_ring_inp, ring_data_prev, vinsn_ring.op, sew);
               
               n_ring_in_d = n_ring_in_q - 1;
-              slide_result_valid = (n_ring_in_q == 1) ? 1'b1 : 1'b0;
+              slide_result_valid = 1'b1;
             
             end else begin
             
               if (op==VSLIDEDOWN) begin
                 // Write data from the current input packet
                 result_queue_d[result_queue_write_pnt_ring_q][lane_id].wdata = merge_ring_data_slide_by_op(fifo_ring_inp, fifo_ring_inp, op, sew);
+                n_ring_in_d = n_ring_in_q - 1;
 
                 // Slidedown needs to wait for 1 more ring packet, so don't commit to VRF just yet
                 slide_result_valid = 1'b0;
@@ -1404,9 +1406,8 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
                 // Update ring pointer
                 // If all packets received, set result queue to valid
                 n_ring_in_d = n_ring_in_q - 1;
-                slide_result_valid = (n_ring_in_q == 1) ? 1'b1 : 1'b0;
+                slide_result_valid = (n_ring_in_q >= 1) ? 1'b1 : 1'b0;
               end
-
             end
           end else begin
             if (vinsn_ring.vfu inside {VFU_Alu, VFU_MFpu}) begin
@@ -1414,16 +1415,25 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               //// REDUCTIONS WITH RING ////
 
               // If this is the last transfer, Cluster-0 should receive data into Lane-0 from Lane-(NrLanes-1) of Cluster-(NrCluster-1)
-              if (cluster_id_i==0 && ring_cnt_q==8*NrLanes)
+              if (cluster_id_i==0 && ring_cnt_q==8*NrLanes) begin
                 result_queue_d[result_queue_write_pnt_ring_q][0].wdata = fifo_ring_inp;
-              else begin
+                if (result_queue_d[result_queue_write_pnt_ring_q][0].wdata == {1'b0, {($bits(elen_t)-1){1'b1}}} && fifo_ring_inp == {1'b0, {($bits(elen_t)-1){1'b1}}}) begin
+                  final_result_red_d = -1;
+                end else begin
+                  final_result_red_d = fifo_ring_inp;
+                end
+              end else begin
                 result_queue_d[result_queue_write_pnt_ring_q][lane_id].wdata = fifo_ring_inp;
-                cluster_red_cnt_d = cluster_red_cnt_q - 1;
-                `ifndef VERILATOR
-                `ifndef TARGET_SYNTHESIS
-                assert (cluster_red_cnt_q != 0) else $error("cluster_red_cnt_q should not be 0 when sending data on the ring for reduction");
-                `endif
-                `endif
+                if (cluster_red_cnt_q == 0) begin
+                  broadcast_cnt_d = broadcast_cnt_q - 1;
+                end else begin
+                  cluster_red_cnt_d = cluster_red_cnt_q - 1;
+                end
+                  `ifndef VERILATOR
+                  `ifndef TARGET_SYNTHESIS
+                  assert (cluster_red_cnt_q >= 1 || broadcast_cnt_q >= 1) else $error("cluster_red_cnt_q and broad_cast_cnt_q should not both be 0 when sending data on the ring for reduction or broadcasting");
+                  `endif
+                  `endif
               end
               slide_result_valid = 1'b1;
             
@@ -1435,81 +1445,57 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
               result_queue_d[result_queue_write_pnt_ring_q][lane_id].wdata = fifo_ring_inp;
               
               // If it is also the last cluster for slidedown, add the scalar value
-              if ((op == VSLIDEDOWN) && (ring_cnt_q > 0) && (ring_cnt_q <= 8*NrLanes) && (cluster_id_i == last_cluster_id)) begin
-                result_queue_d[result_queue_write_pnt_ring_q][last_lane_id].wdata = write_scalar_to_result(result_queue_d[result_queue_write_pnt_ring_q][last_lane_id].wdata, last_elem_offset, scalar_op, sew);
+              if ((op == VSLIDEDOWN) && (ring_cnt_q > 0) && (ring_cnt_q <= 8*NrLanes) && (cluster_id_i == last_cluster_id_ring)) begin
+                result_queue_d[result_queue_write_pnt_ring_q][last_lane_id_ring].wdata = write_scalar_to_result(result_queue_d[result_queue_write_pnt_ring_q][last_lane_id_ring].wdata, last_elem_offset, scalar_op, sew);
               end
 
               n_ring_in_d = n_ring_in_q - 1;
-              slide_result_valid = (n_ring_in_q == 1) ? 1'b1 : 1'b0;
+              slide_result_valid = (n_ring_in_q >= 1) ? 1'b1 : 1'b0;
             end
-          end
-        end else begin
+          end   
+        end else if (finish_without_ring_packet) begin
 
-          ///// NO RING PACKET ////
-
-          // This is to handle cases where we have 1 more commit to be made to VRF, but we do not receive a packet on the ring
-          if ((ring_cnt_q > 0) && (ring_cnt_q <= 8*NrLanes) && (issue_cnt_q ==0)) begin          
+          // Wait for the last local slidedown word before inserting the scalar.
+          if ((ring_cnt_q > 0) && (issue_cnt_q <= 8*NrLanes) &&
+              (op != VSLIDEDOWN || vinsn_queue_d.issue_pnt != vinsn_queue_q.ring_pnt)) begin
               
-            automatic logic finish_last_result = 1'b0;
-            
+            finish_last_result = 1'b0;
+
             // For the last data for slide1down use the scalar op
             case (op)
               VSLIDEDOWN: begin
                 automatic elen_t ring_data_prev = ring_data_prev_q[NrLanes-1];
+                // Edge cluster also uses previous packet
                 if ((cluster_id_i == max_cluster_id) && |ring_data_prev_valid_q) begin
                   result_queue_d[result_queue_write_pnt_ring_q][NrLanes-1].wdata = merge_ring_data_slide_by_op(ring_data_prev, ring_data_prev, op, sew);
-                  
-                  // For slidedown, if we have received at least 1 ring packet, we can use the previous ring data and scalar op to generate the last data
-                  if (cluster_id_i == last_cluster_id) begin
-                    result_queue_d[result_queue_write_pnt_ring_q][last_lane_id].wdata = write_scalar_to_result(result_queue_d[result_queue_write_pnt_ring_q][last_lane_id].wdata, last_elem_offset, scalar_op, sew);
-                  end
-                  finish_last_result = 1'b1;
-
-                  // If it is not the last cluster, and if we are doing a full word write, we will need to wait and receive one more ring packet
-                  if ((cluster_id_i != last_cluster_id) && (ring_cnt_q==8*NrLanes)) begin
-                    finish_last_result = 1'b0;
-                  end
                 end
-                else if (cluster_id_i == last_cluster_id) begin 
-                  if (|ring_data_prev_valid_q && (ring_cnt_q <= (NrLanes << sew))) begin
-                    result_queue_d[result_queue_write_pnt_ring_q][last_lane_id].wdata = write_scalar_to_result(result_queue_d[result_queue_write_pnt_ring_q][last_lane_id].wdata, last_elem_offset, scalar_op, sew);
-                    finish_last_result = 1'b1;
-                  end else if (vinsn_ring.vl_cluster <= (cluster_id_i+1) * NrLanes) begin
-                    // If we small number of elements, we don't receive a ring packet, but we can still generate the last data using the scalar operand
-                    result_queue_d[result_queue_write_pnt_ring_q][last_lane_id].wdata = write_scalar_to_result(result_queue_d[result_queue_write_pnt_ring_q][last_lane_id].wdata, last_elem_offset, scalar_op, sew);
-                    finish_last_result = 1'b1;
-                  end
+                // Only the cluster with last element reaches here; it writes the scalar operand as the last element
+                if (cluster_id_i == last_cluster_id_ring) begin
+                  result_queue_d[result_queue_write_pnt_ring_q][last_lane_id_ring].wdata = write_scalar_to_result(result_queue_d[result_queue_write_pnt_ring_q][last_lane_id_ring].wdata, last_elem_offset, scalar_op, sew);
                 end
+                finish_last_result = 1'b1;
               end
               VSLIDEUP:begin
                 automatic elen_t ring_data_prev = ring_data_prev_q[0];
                 if (cluster_id_i == 0) begin
-                  // If receiving 1 less packet here
-                  if (|ring_data_prev_valid_q && (ring_cnt_q <= (NrLanes << sew))) begin
+                  if (|ring_data_prev_valid_q) begin
                     result_queue_d[result_queue_write_pnt_ring_q][0].wdata = merge_ring_data_slide_by_op(ring_data_prev, ring_data_prev, op, sew);
-                    finish_last_result = 1'b1;
-                  end else if (vinsn_ring.vl_cluster <= total_lanes) begin 
-                    result_queue_d[result_queue_write_pnt_ring_q][0].wdata = merge_ring_data_slide_by_op(scalar_op, splat_scalar_by_sew(scalar_op, sew), op, sew);
-                    finish_last_result = 1'b1;
                   end
+                  else begin
+                    // set scalar value to lane 0
+                    result_queue_d[result_queue_write_pnt_ring_q][0].wdata = write_scalar_to_result(result_queue_d[result_queue_write_pnt_ring_q][0].wdata, 0, scalar_op, sew);
+                  end
+                  finish_last_result = 1'b1;
                 end
               end
             endcase
             if (finish_last_result) begin
-              n_ring_in_d = n_ring_in_q - 1;
-              slide_result_valid = 1'b1;
-              ring_data_prev_d = '0; 
+              ring_data_prev_d = '0;
               ring_data_prev_valid_d = '0;
+              slide_result_valid = 1'b1;
             end
           end
         end
-      end
-    end else if (~vinsn_ring_valid) begin
-
-      // If there is no instruction to handle, and we receive a packet, we just drop the packet
-      // e.g. cluster 0 and vl <= (NrLanes * NrClusters)
-      if (fifo_ring_valid_inp) begin
-        fifo_ring_ready_out = 1'b1;  // Acknowledge fifo that data has been accepted.
       end
     end
 
@@ -1524,25 +1510,19 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
           result_queue_write_pnt_ring_d = '0;
       end
       
+    end
+
+    if (slide_result_valid || receive_broadcast_packet) begin
       if (ring_cnt_q >= 8 *NrLanes) begin
         ring_cnt_d = ring_cnt_q - 8*NrLanes;
       end else begin
         ring_cnt_d = '0;
-        `ifndef VERILATOR
-        `ifndef TARGET_SYNTHESIS
-        assert(ring_cnt_q != 0)
-          else $error("ring_cnt_q should not be 0 here");
-        `endif
-        `endif
       end
-
-      n_ring_in_d = n_ring_in_init_d;
 
       // Update counters and pointers
       if (vinsn_ring_valid && ring_cnt_d == '0) begin
-        ring_data_prev_d = '0; 
+        ring_data_prev_d = '0;
         ring_data_prev_valid_d = '0;
-            
         vinsn_queue_d.ring_cnt -= 1;
         vinsn_queue_d.ring_pnt += 1;
         if (vinsn_queue_d.ring_pnt == VInsnQueueDepth) begin
@@ -1557,23 +1537,23 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
           ring_cnt_d = ring_vinsn.op inside {VSLIDEUP, VSLIDEDOWN}
                         ? ring_vinsn.vl << int'(ring_vinsn.vtype.vsew)
                         : (NrLanes * ($clog2(NrLanes))) << EW64;
+          n_ring_in_d = slide_ring_packets_in(ring_vinsn,
+            vinsn_queue_q.packet_shape[vinsn_queue_d.ring_pnt], cluster_id_i);
 
           // Add packets for inter cluster reduction
           if (ring_vinsn.vfu inside {VFU_Alu, VFU_MFpu}) begin
             // Packets to be received for reduction from ring, cluster0 receives 1 additional packet for final result
             ring_cnt_d += (NrLanes * (cluster_reduction_rx_cnt_init(cluster_id_i) - 1 + (cluster_id_i==0 ? 1 : 0))) << EW64;
             
+            if (ring_vinsn.broadcast && cluster_id_i != 0)
+              ring_cnt_d += NrLanes << EW64;
+
             // Handle edge case when not all clusters participate in reduction
             if (ring_vinsn.vl_cluster <= (cluster_id_i+1)*NrLanes) begin
               ring_cnt_d += (NrLanes * ext_reduction_rx_cnt_init(cluster_id_i)) << EW64;
             end
           end
 
-          // Find the number of packets coming in. Maximum possible is NrLanes
-          stride -= cluster_strides * (8 * total_lanes); 
-          n_ring_in_d = stride >> ring_vinsn.vtype.vsew;
-          n_ring_in_d = n_ring_in_d > NrLanes ? NrLanes : n_ring_in_d;
-          n_ring_in_init_d = n_ring_in_d;
         end
       end
     end
@@ -1582,25 +1562,38 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
     //  Accept new instruction  //
     //////////////////////////////
 
-    if (!vinsn_queue_full && pe_req_valid_i && !vinsn_running_q[pe_req_i.id] &&
+    if (!direct_active && !pe_req_i.direct_slide && !vinsn_queue_full &&
+        pe_req_valid_i && !vinsn_running_q[pe_req_i.id] &&
       (pe_req_i.vfu == VFU_SlideUnit || pe_req_i.op inside {[VREDSUM:VWREDSUM], [VFREDUSUM:VFWREDOSUM]})) begin
+      
+      // For slide instruction it must be ensured that they only start when all participating clusters are ready to execute the slide instruction
+      // else ring packets will be missed. 
+      if (pe_req_i.vfu == VFU_SlideUnit && sldu_wait_q == 0) begin 
+        sldu_wait_d= 1'b1;
+        sldu_red_completed_o = 1'b1;
+      end
+
       vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt] = pe_req_i;
       vinsn_running_d[pe_req_i.id]                  = 1'b1;
 
-      // Calculate the slide offset inside the vector register
-      if (pe_req_i.op inside {VSLIDEUP, VSLIDEDOWN})
-        vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt].stride = pe_req_i.stride << int'(pe_req_i.vtype.vsew);
-      
+
       // Always move 64-bit packs of data from one lane to the other
       if (pe_req_i.vfu inside {VFU_Alu, VFU_MFpu})
         vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt].vtype.vsew = EW64;
+
+      if (pe_req_i.op inside {VSLIDEUP, VSLIDEDOWN}) begin
+        // Store the byte offset and packet shape with the instruction for issue and ring receive.
+        vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt].stride = pe_req_i.stride << int'(pe_req_i.vtype.vsew);
+        vinsn_queue_d.packet_shape[vinsn_queue_q.accept_pnt] =
+          slide_packet_shape(pe_req_i.vl, vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt].vtype.vsew);
+      end
 
       if (vinsn_queue_d.commit_cnt == '0) begin
         automatic elen_t stride = vinsn_queue_d.vinsn[vinsn_queue_q.commit_pnt].stride;
         automatic logic [$clog2(MAXVL/8):0] cluster_strides = stride >> ($clog2(NrLanes * 8) + num_clusters_i);
         commit_cnt_d = pe_req_i.op inside {VSLIDEUP, VSLIDEDOWN}
-                     ? pe_req_i.vl << int'(pe_req_i.vtype.vsew)
-                     : (NrLanes * ($clog2(NrLanes))) << EW64;
+                    ? pe_req_i.vl << int'(pe_req_i.vtype.vsew)
+                    : (NrLanes * ($clog2(NrLanes))) << EW64;
 
         // Add packets for inter cluster reduction
         if (pe_req_i.vfu inside {VFU_Alu, VFU_MFpu}) begin
@@ -1618,27 +1611,30 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
 
       // Set expected ring counter packets for the instruction
       if (vinsn_queue_d.ring_cnt == '0) begin
-        automatic elen_t stride = vinsn_queue_d.vinsn[vinsn_queue_q.ring_pnt].stride;
-        automatic logic [$clog2(MAXVL/8):0] cluster_strides = stride >> ($clog2(NrLanes * 8) + num_clusters_i);
+        // The ring may have retired its previous instruction this cycle.
+        // Initialize the counters with the newly accepted entry in either case.
+        automatic pe_req_t ring_vinsn = vinsn_queue_d.vinsn[vinsn_queue_q.accept_pnt];
+        ring_data_prev_d = '0;
+        ring_data_prev_valid_d = '0;
+
         ring_cnt_d = pe_req_i.op inside {VSLIDEUP, VSLIDEDOWN}
-                     ? pe_req_i.vl << int'(pe_req_i.vtype.vsew)
-                     : (NrLanes * ($clog2(NrLanes))) << EW64;
+                   ? pe_req_i.vl << int'(pe_req_i.vtype.vsew)
+                   : (NrLanes * ($clog2(NrLanes))) << EW64;
+        n_ring_in_d = slide_ring_packets_in(ring_vinsn,
+          vinsn_queue_d.packet_shape[vinsn_queue_q.accept_pnt], cluster_id_i);
 
         // Add packets for inter cluster reduction
         if (pe_req_i.vfu inside {VFU_Alu, VFU_MFpu}) begin
           // Packets to be received for reduction from ring, cluster0 receives 1 additional packet for final result
           ring_cnt_d += (NrLanes * (cluster_reduction_rx_cnt_init(cluster_id_i) - 1 + (cluster_id_i==0 ? 1 : 0))) << EW64;
+
+          ring_cnt_d += (pe_req_i.broadcast && cluster_id_i != 0) ? (NrLanes * (1  << EW64)) : 0;       // During broadcasting each cluster only receives 1 packet
+
           if (pe_req_i.vl_cluster <= (cluster_id_i+1)*NrLanes) begin
             ring_cnt_d += (NrLanes * ext_reduction_rx_cnt_init(cluster_id_i)) << EW64;
           end
         end
 
-        stride -= cluster_strides * (8 * total_lanes);
-
-        // Find the number of packets expected on the ring interface
-        n_ring_in_d = stride >> vinsn_queue_d.vinsn[vinsn_queue_q.ring_pnt].vtype.vsew;
-        n_ring_in_d = n_ring_in_d > NrLanes ? NrLanes : n_ring_in_d;
-        n_ring_in_init_d = n_ring_in_d;
       end
 
       // Bump pointers and counters of the vector instruction queue
@@ -1651,9 +1647,126 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       vinsn_queue_d.ring_cnt += 1;
       vinsn_queue_d.commit_cnt += 1;
     end
+
+    if (direct_start)
+      vinsn_running_d[pe_req_i.id] = 1'b1;
+    
+    if (direct_done)
+      pe_resp.vinsn_done[direct_id] = 1'b1;
+    
+    if (direct_active) begin
+      sldu_result_req_o = direct_result_valid;
+      sldu_result_addr_o = {NrLanes{direct_result_addr}};
+      sldu_result_id_o = {NrLanes{direct_id}};
+      sldu_result_wdata_o = direct_result;
+      sldu_result_be_o = direct_result_be;
+    end
   end: p_sldu
 
   //// Helper functions for handling ring data and slide operations ////
+
+  function automatic slide_packet_shape_t slide_packet_shape(
+    input vlen_t vl,
+    input rvv_pkg::vew_e sew
+  );
+    localparam int unsigned WordShiftWidth = $clog2($clog2(NrLanes) + int'(EW64) + 1);
+    automatic logic [WordShiftWidth-1:0] word_shift =
+      WordShiftWidth'(slide_word_shift(sew, NrLanes, '0));
+    automatic vlen_t tail_mask = (vlen_t'(1) << word_shift) - 1'b1;
+    automatic vlen_t tail = vl & tail_mask;
+    automatic slide_packet_shape_t shape;
+
+    shape.has_tail = tail != 0;
+    shape.short_tail = shape.has_tail && tail <= vlen_t'(NrLanes);
+    shape.rows = (vl >> word_shift) + vlen_t'(shape.has_tail);
+    return shape;
+  endfunction
+
+  function automatic vlen_t trim_slide_packets(input vlen_t rows, input logic trim);
+    return trim && rows != 0 ? rows - 1'b1 : rows;
+  endfunction
+
+  function automatic vlen_t slideup_ring_packets(
+    input slide_packet_shape_t shape,
+    input rvv_pkg::vew_e sew,
+    input logic boundary_cluster
+  );
+    // Trim the sender at the last participating cluster and the receiver at cluster 0.
+    return trim_slide_packets(shape.rows, boundary_cluster && (sew == EW64 || shape.short_tail));
+  endfunction
+
+  function automatic vlen_t cluster_elements(
+    input vlen_t vl_total,
+    input int cluster
+  );
+    return cluster_local_vl(vlen_cluster_t'(vl_total), NrLanes, num_clusters_i, id_cluster_t'(cluster));
+  endfunction
+
+  function automatic vlen_t vslidedown_ring_packets_in(
+    input pe_req_t insn,
+    input slide_packet_shape_t shape,
+    input id_cluster_t cluster_id,
+    input id_cluster_t last_cluster_id
+  );
+    automatic logic last_participant = cluster_id == last_cluster_id;
+
+    if (last_participant && insn.vl <= vlen_t'(NrLanes))
+      return '0;
+
+    if (last_participant && (insn.vtype.vsew == EW64 ||
+                            (cluster_id != max_cluster_id && shape.short_tail)))
+      return trim_slide_packets(shape.rows, 1'b1);
+
+    // The end of the ring can receive a wraparound packet for a full final row.
+    if (insn.vtype.vsew != EW64 && cluster_id == max_cluster_id && !last_participant &&
+        !shape.has_tail && shape.rows != 0)
+      return shape.rows + 1'b1;
+
+    return shape.rows;
+  endfunction: vslidedown_ring_packets_in
+
+  // n_ring_in belongs to the ring stage. Initialize it together with ring_cnt
+  // so a following instruction cannot be mistaken for a packet-free tail of
+  // the instruction that just completed.
+  function automatic vlen_t slide_ring_packets_in(
+    input pe_req_t insn,
+    input slide_packet_shape_t shape,
+    input id_cluster_t cluster_id
+  );
+    automatic vlen_cluster_t rem = insn.vl_cluster & (vlen_cluster_t'(tot_lanes) - 1);
+    automatic id_cluster_t last_cluster = (rem == 0)
+                                           ? max_cluster_id
+                                           : id_cluster_t'((rem - 1) >> $clog2(NrLanes));
+    automatic vlen_t cluster_strides = insn.stride >> ($clog2(8*NrLanes) + num_clusters_i);
+    automatic vlen_t eff_stride = insn.stride - (cluster_strides * (ELENB * tot_lanes));
+
+    unique case (insn.op)
+      VSLIDEUP: begin
+        slide_ring_packets_in = eff_stride == 0 ? '0 :
+          slideup_ring_packets(shape, insn.vtype.vsew, cluster_id == 0);
+      end
+      VSLIDEDOWN: begin
+        if (insn.vl == 0 || eff_stride == 0 ||
+            ((cluster_id == 0) && (insn.vl_cluster <= tot_lanes) && !insn.use_scalar_op)) begin
+          slide_ring_packets_in = '0;
+        end else begin
+          slide_ring_packets_in = vslidedown_ring_packets_in(insn, shape, cluster_id, last_cluster);
+        end
+      end
+      default: slide_ring_packets_in = '0;
+    endcase
+  endfunction: slide_ring_packets_in
+
+  function automatic int unsigned cluster_id_bits(input id_cluster_t id);
+      cluster_id_bits = 1;
+      for (int i = $bits(id)-1; i >= 1; i--) begin
+          if (id[i]) begin
+              cluster_id_bits = i + 1;
+              return cluster_id_bits;
+          end
+      end
+  endfunction : cluster_id_bits
+
 
   // Function to merge ring data based on slide operation direction (VSLIDEDOWN vs VSLIDEUP)
   function automatic elen_t merge_ring_data_slide_by_op(elen_t new_data, elen_t prev_data, ara_op_e op, rvv_pkg::vew_e sew);
@@ -1678,7 +1791,7 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   // Function to merge new ring data with previous ring data based on element width (vsew)
   function automatic elen_t merge_ring_data_slidedown(elen_t new_data, elen_t prev_data, rvv_pkg::vew_e sew);
     case (sew)
-      EW64: merge_ring_data_slidedown = {new_data};
+      EW64: merge_ring_data_slidedown = {prev_data};
       EW32: merge_ring_data_slidedown = {new_data[31:0], prev_data[63:32]};
       EW16: merge_ring_data_slidedown = {new_data[15:0], prev_data[31:16], prev_data[63:48], prev_data[47:32]};
       EW8:  merge_ring_data_slidedown = {new_data[7:0], prev_data[15:8], prev_data[31:24], prev_data[23:16], prev_data[63:32]};
@@ -1716,6 +1829,15 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
   //         Since 0 is not in bypass 3->0, 0->1 also happens. But the FPU in last lane of cluster-0 and 1, receiving data from SLDU ignores it.
   //         This is tracked by the reduction_rx_cnt_d in FPU. 
   // Last-Step: Finally 3 sends result to 1.
+  // A node forwards at the powers of two below its lowest set bit.
+  // Cluster zero starts the tree. Truncate edges beyond the last participant.
+  function automatic int unsigned broadcast_sends(id_cluster_t cluster, id_cluster_t last);
+    broadcast_sends = 0;
+    for (int step = 0; step < $clog2(MaxNrClusters); step++)
+      if ((int'(cluster) % (1 << (step + 1))) == 0 &&
+          int'(cluster) + (1 << step) <= int'(last)) broadcast_sends++;
+  endfunction
+
   function automatic cluster_reduction_rx_cnt_t cluster_reduction_rx_cnt_init(id_cluster_t clusterId);
     case (clusterId)
       0:  cluster_reduction_rx_cnt_init = cluster_reduction_rx_cnt_t'(1);
@@ -1789,8 +1911,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       pe_resp_o             <= '0;
       result_final_gnt_q    <= '0;
       red_stride_cnt_q      <= 1;
-      np2_loop_mux_sel_q    <= NP2_EXT_SEL;
-      slide_np2_buf_valid_q <= 1'b0;
     end else begin
       vinsn_running_q       <= vinsn_running_d;
       issue_cnt_q           <= issue_cnt_d;
@@ -1803,8 +1923,6 @@ module sldu import ara_pkg::*; import rvv_pkg::*; #(
       pe_resp_o             <= pe_resp;
       result_final_gnt_q    <= result_final_gnt_d;
       red_stride_cnt_q      <= red_stride_cnt_d;
-      np2_loop_mux_sel_q    <= np2_loop_mux_sel_d;
-      slide_np2_buf_valid_q <= slide_np2_buf_valid_d;      
     end
   end
 

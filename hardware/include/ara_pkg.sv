@@ -125,8 +125,8 @@ package ara_pkg;
     VSADDU, VSADD, VSSUBU, VSSUB, VAADDU, VAADD, VASUBU, VASUB, VSSRL, VSSRA, VNCLIP, VNCLIPU,
     // Shifts,
     VSLL, VSRL, VSRA, VNSRL, VNSRA,
-    // Merge
-    VMERGE,
+    // Merge and whole-register moves
+    VMERGE, VMVNR,
     // Scalar moves to VRF
     VMVSX, VFMVSF,
     // Integer Reductions
@@ -297,7 +297,12 @@ package ara_pkg;
     // 2nd scalar operand: stride for constant-strided vector load/stores, slide offset for vector
     // slides
     elen_t stride;
-    logic is_stride_np2;
+    vlen_cluster_t slide_offset;
+    
+    logic direct_slide;             // Generic slide with a single source stream
+    logic is_mask_instr;            // indicates if a reduction instruction is part of a mask instruction
+    logic is_vmsof;                 // indicates for the xor instruction that a bit must be set due to VMSOF
+    logic broadcast;                // vfirst value must be broadcasted from cluster 0 to all other clusters
 
     // Destination vector register
     logic [4:0] vd;
@@ -317,8 +322,11 @@ package ara_pkg;
     resize_e cvt_resize;
 
     // Vector machine metadata
-    vlen_t vl;
-    vlen_cluster_t vl_cluster;
+    vlen_t vl;                        // potentially internally modified vector length
+    vlen_cluster_t vl_cluster;        // used for operand requesting etc.
+    vlen_t vl_org;                    // original vector length
+    vlen_cluster_t vl_cluster_org;
+
     vlen_t vstart;
     rvv_pkg::vtype_t vtype;
 
@@ -405,7 +413,12 @@ package ara_pkg;
 
     // 2nd scalar operand: stride for constant-strided vector load/stores
     elen_t stride;
-    logic is_stride_np2;
+    vlen_cluster_t slide_offset;
+
+    logic direct_slide;             // Generic slide with a single source stream
+    logic is_mask_instr;            // indicates if a reduction instruction is part of a mask instruction
+    logic is_vmsof;                 // indicates for the xor instruction that a bit must be set due to VMSOF
+    logic broadcast;                // vfirst value must be broadcasted from cluster 0 to all other clusters
 
     // Destination vector register
     logic [4:0] vd;
@@ -422,8 +435,11 @@ package ara_pkg;
     resize_e cvt_resize;
 
     // Vector machine metadata
-    vlen_t vl;
-    vlen_cluster_t vl_cluster;
+    vlen_t vl;                        // potentially internally modified vector length
+    vlen_cluster_t vl_cluster;        // used for operand requesting etc.
+    vlen_t vl_org;                    // original vector length
+    vlen_cluster_t vl_cluster_org;
+
     vlen_t vstart;
     rvv_pkg::vtype_t vtype;
   
@@ -439,6 +455,58 @@ package ara_pkg;
     // Reshuffle variable
     logic is_reshuffle;
   } pe_req_t;
+
+  // Distribute global elements in rounds of nr_lanes elements per cluster.
+  // num_clusters is log2 of the configured count, including zero for one cluster.
+  function automatic vlen_t cluster_local_vl(vlen_cluster_t global_vl, int nr_lanes,
+                                            num_cluster_t num_clusters, id_cluster_t cluster_id);
+    int unsigned round_shift, tail, cluster_start;
+    vlen_cluster_t round_elements;
+    round_shift = $clog2(nr_lanes) + int'(num_clusters);
+    round_elements = vlen_cluster_t'(nr_lanes) << num_clusters;
+    tail = int'(global_vl & (round_elements - 1));
+    cluster_start = int'(cluster_id) * nr_lanes;
+    return vlen_t'((global_vl >> round_shift) * nr_lanes +
+      (tail <= cluster_start ? 0 :
+       tail >= cluster_start + nr_lanes ? nr_lanes : tail - cluster_start));
+  endfunction
+
+  // For the following helper functions:
+  // 1 row is considered 64-bits x NrLanes x NrClusters
+  
+  // Find the number of vector elements in 1 row
+  function automatic int unsigned slide_word_shift(rvv_pkg::vew_e sew, int nr_lanes, num_cluster_t num_clusters);
+    return $clog2(nr_lanes) + int'(num_clusters) + int'(rvv_pkg::EW64) - int'(sew);
+  endfunction
+
+  // Find the number of rows based on vector length
+  function automatic vlen_t slide_rows(input vlen_cluster_t vl, input int unsigned word_shift);
+    return vlen_t'((int'(vl) + (1 << word_shift) - 1) >> word_shift);
+  endfunction
+
+  // Maximum vl within a cluster
+  function automatic vlen_t slide_local_vlmax(rvv_pkg::vtype_t vtype);
+    vlen_t base_vlmax;
+    base_vlmax = vlen_t'(VLENB >> vtype.vsew);
+    return vtype.vlmul[2] ? base_vlmax >> (8 - int'(vtype.vlmul)) : base_vlmax << int'(vtype.vlmul);
+  endfunction
+
+  function automatic vlen_t slide_source_rows(pe_req_t req, int nr_lanes, num_cluster_t num_clusters);
+    int unsigned word_shift, offset_rows, dest_rows, max_rows, requested_rows;
+    word_shift = slide_word_shift(req.vtype.vsew, nr_lanes, num_clusters);
+    offset_rows = int'(req.slide_offset) >> word_shift;
+    dest_rows = int'(slide_rows(req.vl_cluster, word_shift));
+    if (req.op == VSLIDEUP)
+      return vlen_t'(dest_rows - offset_rows);
+
+    // Allow the last physical word of a fractional group. Writeback zeros
+    // elements beyond VLMAX, including those within this last word.
+    max_rows = int'(slide_rows(vlen_cluster_t'(slide_local_vlmax(req.vtype)), word_shift - int'(num_clusters)));
+    requested_rows = dest_rows + int'((req.slide_offset & ((1 << word_shift) - 1)) != 0);
+    if (offset_rows >= max_rows)
+      return '0;
+    return vlen_t'(requested_rows < max_rows - offset_rows ? requested_rows : max_rows - offset_rows);
+  endfunction
 
   typedef struct packed {
     // Each set bit indicates that the corresponding vector loop has finished execution
@@ -931,6 +999,13 @@ package ara_pkg;
 
    return element_shuffle_index[byte_index];*/
   endfunction : shuffle_index
+
+  // For simpler elaboration in verilator
+  function automatic vlen_t shuffle_index_runtime(vlen_t byte_idx, int nr_lanes,
+                                                   rvv_pkg::vew_e ew);
+    /* verilator no_inline_task */
+    return shuffle_index(byte_idx, nr_lanes, ew);
+  endfunction
 
   // Function to find the offset to the vrf byte index 
   // To support the Axi bandwidth lesser than 64*N bits. 
@@ -2115,11 +2190,17 @@ package ara_pkg;
   endfunction : vfrsqrt7_fp64
 
   // Definitions for ring interconnect
+
+  typedef struct packed {
+    vlen_cluster_t count;
+    id_cluster_t dst_cluster;
+  } iota_carry_t;
   
   typedef struct packed {
     logic [ELEN-1:0] data;
     id_lane_t src_lane, dst_lane;
     id_cluster_t src_cluster, dst_cluster;
+    logic is_iota;
   } remote_data_t;
 
   function automatic logic find_ring_dir(id_cluster_t src, id_cluster_t dst, logic [cf_math_pkg::idx_width(MaxNrClusters)-1:0] numClusters);

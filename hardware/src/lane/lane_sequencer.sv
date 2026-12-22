@@ -265,12 +265,20 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
       // Vector length calculation
       vfu_operation_d.vl = pe_req.vl / NrLanes;
       // If lane_id_i < vl % NrLanes, this lane has to execute one extra micro-operation.
-      if (lane_id_i < pe_req.vl[idx_width(NrLanes)-1:0]) vfu_operation_d.vl += 1;
+      if (lane_id_i < pe_req.vl[idx_width(NrLanes)-1:0] || (|pe_req.vl[idx_width(NrLanes)-1:0] && pe_req.op inside {[VMFEQ:VMXNOR]}))
+        vfu_operation_d.vl += 1;
 
       // Vector start calculation
       vfu_operation_d.vstart = pe_req.vstart / NrLanes;
-      // If lane_id_i < vstart % NrLanes, this lane needs to execute one micro-operation less.
-      if (lane_id_i < pe_req.vstart[idx_width(NrLanes)-1:0]) vfu_operation_d.vstart -= 1;
+      if (pe_req.op == VMVNR) begin
+        automatic int word_shift = int'(EW64) - int'(pe_req.vtype.vsew);
+        // Count the prestart elements owned by this lane and skip full source words.
+        if (lane_id_i < pe_req.vstart % NrLanes) vfu_operation_d.vstart += 1;
+        if (vfu_operation_d.vstart >= vfu_operation_d.vl) vfu_operation_d.vl = '0;
+        else vfu_operation_d.vl -= (vfu_operation_d.vstart >> word_shift) << word_shift;
+      end else if (lane_id_i < pe_req.vstart[idx_width(NrLanes)-1:0]) begin
+        vfu_operation_d.vstart -= 1;
+      end
 
       // Mark the vector instruction as running
       vinsn_running_d[pe_req.id] = (vfu_operation_d.vfu != VFU_None) ? 1'b1 : 1'b0;
@@ -283,6 +291,13 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
         vfu_operation_valid_d = 1'b0;
         // We are already done with this instruction
         vinsn_done_d[pe_req.id] |= 1'b1;
+        vinsn_running_d[pe_req.id] = 1'b0;
+      end
+
+      // Native prefix operations read their operands directly in MASKU.
+      if (vfu_operation_d.op inside {[VMSBF:VID]}) begin
+        vfu_operation_valid_d = 1'b0;
+        vinsn_done_d[pe_req.id] = 1'b1;
         vinsn_running_d[pe_req.id] = 1'b0;
       end
 
@@ -309,7 +324,7 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
             target_fu  : ALU_SLDU,
             default    : '0
           };
-          operand_request_push[AluA] = pe_req.use_vs1;
+          operand_request_push[AluA] = pe_req.use_vs1 && (pe_req.op != VMVNR || vfu_operation_d.vl != 0);
 
           operand_request_i[AluB] = '{
             id         : pe_req.id,
@@ -540,58 +555,16 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
             hazard   : pe_req.hazard_vs2 | pe_req.hazard_vd,
             default  : '0
           };
-          operand_request_push[SlideAddrGenA] = pe_req.use_vs2;
-
-          unique case (pe_req.op)
-            VSLIDEUP: begin
-              // We need to trim full words from the end of the vector that are not used
-              // as operands by the slide unit.
-              // Since this request goes outside of the lane, we might need to request an
-              // extra operand regardless of whether it is valid in this lane or not.
-              
-              // Find the stride within a given cluster
-              // TODO: To confirm if it works for all slideups
-              automatic vlen_t cluster_stride = (pe_req.stride << pe_req_i.vtype.vsew) >> ($clog2(8*NrLanes) + num_clusters_i);
-              automatic vlen_t num_el = (cluster_stride * NrLanes * 8) >> pe_req_i.vtype.vsew;
-              operand_request_i[SlideAddrGenA].vl =
-              (pe_req.vl - num_el + NrLanes - 1) / NrLanes;
-            end
-            VSLIDEDOWN: begin
-              // Extra elements to ask, because of the stride
-              logic [$clog2(8*NrLanes)-1:0] extra_stride;
-              // Need one bit more than vl, since we will also add the stride contribution
-              logic [$size(pe_req.vl):0] vl_tot;
-
-              // We need to trim full words from the start of the vector that are not used
-              // as operands by the slide unit.
-              operand_request_i[SlideAddrGenA].vstart = 0; // pe_req.stride / NrLanes;
-
-              // The stride move the initial address in boundaries of 8*NrLanes Byte.
-              // If the stride is not multiple of a full VRF word (8*NrLanes Byte),
-              // we must request it as well from the VRF
-
-              // Find the number of extra elements to ask, related to the stride
-              unique case (pe_req.eew_vs2)
-                EW8 : extra_stride = pe_req.stride[$clog2(8*NrLanes)-1:0];
-                EW16: extra_stride = {1'b0, pe_req.stride[$clog2(4*NrLanes)-1:0]};
-                EW32: extra_stride = {2'b0, pe_req.stride[$clog2(2*NrLanes)-1:0]};
-                EW64: extra_stride = {3'b0, pe_req.stride[$clog2(1*NrLanes)-1:0]};
-                default:
-                  extra_stride = {3'b0, pe_req.stride[$clog2(1*NrLanes)-1:0]};
-              endcase
-
-              // Find the total number of elements to be asked
-              vl_tot = pe_req.vl;
-              if (!pe_req.use_scalar_op)
-                vl_tot += extra_stride;
-
-              // Ask the elements, and ask one more if we do not perfectly divide NrLanes
-              operand_request_i[SlideAddrGenA].vl = vl_tot / NrLanes;
-              if (operand_request_i[SlideAddrGenA].vl * NrLanes != vl_tot)
-                operand_request_i[SlideAddrGenA].vl += 1;
-            end
-            default:;
-          endcase
+          if (pe_req.direct_slide) begin
+            automatic int unsigned word_shift = slide_word_shift(pe_req.vtype.vsew, NrLanes, num_clusters_i);
+            automatic int unsigned lane_shift = int'(EW64) - int'(pe_req.vtype.vsew);
+            operand_request_i[SlideAddrGenA].vl = slide_source_rows(pe_req, NrLanes, num_clusters_i) << lane_shift;
+            operand_request_i[SlideAddrGenA].vstart = pe_req.op == VSLIDEDOWN ? vlen_t'((pe_req.slide_offset >> word_shift) << lane_shift) : '0;
+          end else begin
+            operand_request_i[SlideAddrGenA].vl = (pe_req.vl + NrLanes - 1) / NrLanes;
+          end
+          operand_request_push[SlideAddrGenA] = pe_req.use_vs2 &&
+            operand_request_i[SlideAddrGenA].vl != 0;
 
           // This vector instruction uses masks
           operand_request_i[MaskM] = '{
@@ -599,7 +572,7 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
             vs     : VMASK,
             eew    : pe_req.vtype.vsew,
             vtype  : pe_req.vtype,
-            vstart : vfu_operation_d.vstart,
+            vstart : pe_req.direct_slide ? '0 : vfu_operation_d.vstart,
             hazard : pe_req.hazard_vm | pe_req.hazard_vd,
             vl     : (pe_req.vl / NrLanes / 8) >> int'(pe_req.vtype.vsew),
             default: '0
@@ -641,7 +614,7 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
           operand_request_i[AluB] = '{
             id      : pe_req.id,
             vs      : pe_req.vs2,
-            eew     : pe_req.eew_vs2,
+            eew     : (pe_req.op inside{[VCPOP:VFIRST]}) ? EW8 : pe_req.eew_vs2,
             scale_vl: pe_req.scale_vl,
             vtype   : pe_req.vtype,
             vstart  : vfu_operation_d.vstart,
@@ -663,6 +636,9 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
             if ((operand_request_i[AluB].vl << (int'(EW64) - int'(pe_req.eew_vs2))) * NrLanes !=
                 pe_req.vl) operand_request_i[AluB].vl += 1;
           end
+          // Fetch every source byte needed by either scalar mask operation.
+          if (pe_req.op inside {[VCPOP:VFIRST]})
+            operand_request_i[AluB].vl = (pe_req.vl + NrLanes - 1) / NrLanes;
           operand_request_push[AluB] = pe_req.use_vs2 && !(pe_req.op inside {[VMFEQ:VMFGE]});
 
           operand_request_i[MulFPUA] = '{
@@ -720,15 +696,34 @@ module lane_sequencer import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::
             vtype  : pe_req.vtype,
             // Since this request goes outside of the lane, we might need to request an
             // extra operand regardless of whether it is valid in this lane or not.
-            vl     : (pe_req.vl / NrLanes / ELEN),
+            vl     : (pe_req.op inside{[VCPOP:VFIRST]}) ? (pe_req.vl / NrLanes) : (pe_req.vl / NrLanes / ELEN),
             vstart : vfu_operation_d.vstart,
             hazard : pe_req.hazard_vm,
             default: '0
           };
-          if ((operand_request_i[MaskM].vl * NrLanes * ELEN) != pe_req.vl) begin
-            operand_request_i[MaskM].vl += 1;
+          if (pe_req.op inside{[VCPOP:VFIRST]}) begin
+            if ((operand_request_i[MaskM].vl * NrLanes) != pe_req.vl) begin
+              operand_request_i[MaskM].vl += 1;
+            end
+          end else begin
+            if ((operand_request_i[MaskM].vl * NrLanes * ELEN) != pe_req.vl) begin
+              operand_request_i[MaskM].vl += 1;
+            end
           end
+
           operand_request_push[MaskM] = !pe_req.vm;
+          if (pe_req.op inside {VIOTA, VID}) begin
+            // Each packed word holds ELEN mask bits per lane, independent of SEW.
+            // MASKU walks from the first word and gates writes before vstart.
+            operand_request_i[MaskB] = '{id: pe_req.id, vs: pe_req.vs2, eew: EW64,
+              vtype: pe_req.vtype, hazard: pe_req.hazard_vs2,
+              vl: (int'(pe_req.vl) + NrLanes*ELEN - 1) / (NrLanes*ELEN), default: '0};
+            operand_request_push[AluB] = 1'b0;
+            operand_request_push[MaskB] = pe_req.op == VIOTA;
+            operand_request_i[MaskM].eew = EW64;
+            operand_request_i[MaskM].vl = operand_request_i[MaskB].vl;
+            operand_request_i[MaskM].vstart = '0;
+          end
         end
         VFU_None: begin
           operand_request_i[MaskB] = '{

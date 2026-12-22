@@ -184,9 +184,11 @@ ara_tests_all = vaadd \
             vcompress \
             vreshuffle
 
+# These are the tests currently running on the CI
 ara_tests = vadd \
                vwadd \
                vand \
+               vmseq \
                vsll \
                vnsrl \
                vmin \
@@ -196,6 +198,9 @@ ara_tests = vadd \
                vmacc \
                vwmacc \
                vmv \
+               vmvxs \
+               vmvsx \
+               vmvnrr \
                vfadd \
                vfwadd \
                vfmul \
@@ -206,6 +211,8 @@ ara_tests = vadd \
                vfrsqrt7 \
                vfrec7 \
                vfmv \
+               vfmvfs \
+               vfmvsf \
                vfcvt \
                vfwcvt \
                vfncvt \
@@ -214,9 +221,18 @@ ara_tests = vadd \
                vle32 \
                vle64 \
                vluxei \
+               vslideup \
+               vslidedown \
                vslide1up \
                vslide1down \
                vredsum \
+               vmsbf \
+               vmsof \
+               vmsif \
+               vfirst \
+               vcpop \
+               viota \
+               vid \
                vredand \
                vwredsum \
                vfredusum \

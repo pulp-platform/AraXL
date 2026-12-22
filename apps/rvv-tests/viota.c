@@ -5,7 +5,92 @@
 // Author: Matheus Cavalcante <matheusd@iis.ee.ethz.ch>
 //         Basile Bougenot <bbougenot@student.ethz.ch>
 
-#include "vector_macros.h"
+#include "mask_test.h"
+
+enum {
+  IotaRegisterE64 = VLEN * NR_CLUSTERS / 64,
+  IotaCheckElements = IotaRegisterE64 + 272
+};
+static uint8_t iota_output[IotaCheckElements * sizeof(uint64_t)] TEST_BUFFER;
+
+static void check_iota(size_t avl, unsigned sew, unsigned lmul, int masked,
+                       unsigned pattern) {
+  const size_t span = avl + 3;
+  const unsigned bytes = sew / 8;
+  mask_test_fill(pattern == 0 ? 0 : 0xff, pattern == 2 ? 0 : 0xff);
+  if (pattern == 0) mask_test_source[0] = 0xf0;
+  if (pattern == 1 || pattern == 4) {
+    for (size_t i = 0; i < (span+7)/8; i++) {
+      mask_test_source[i] = (i & 1) ? 0xe9 : 0x5b;
+      mask_test_predicate[i] = (i & 1) ? 0x4c : 0xd6;
+    }
+  }
+  mask_test_load_masks(span);
+  if (pattern == 4) {
+    // Seed the destination in packed mask layout, then preserve its old bytes
+    // through a partial ordinary write.
+    for (size_t i = 0; i < span*bytes; i++) iota_output[i] = 0xff;
+    test_set_vl(span*sew, 8, 8);
+    asm volatile("vlm.v v16, (%0)" :: "r"(iota_output) : "v16", "memory");
+  } else {
+    if (test_set_vl(span, sew, lmul) != span) {
+      num_failed++;
+      return;
+    }
+    asm volatile("vmv.v.i v16, -1" ::: "v16", "memory");
+  }
+  if (avl == 0) {
+    VSET_ZERO(e8, m1);
+  } else if (test_set_vl(avl, sew, lmul) != avl) {
+    num_failed++;
+    return;
+  }
+  if (masked)
+    asm volatile("viota.m v16, v8, v0.t" ::: "v16", "memory");
+  else
+    asm volatile("viota.m v16, v8" ::: "v16", "memory");
+
+  test_set_vl(span, sew, lmul);
+  switch (sew) {
+  case 8: asm volatile("vse8.v v16, (%0)" :: "r"(iota_output) : "memory"); break;
+  case 16: asm volatile("vse16.v v16, (%0)" :: "r"(iota_output) : "memory"); break;
+  case 32: asm volatile("vse32.v v16, (%0)" :: "r"(iota_output) : "memory"); break;
+  case 64: asm volatile("vse64.v v16, (%0)" :: "r"(iota_output) : "memory"); break;
+  }
+  uint64_t count = 0;
+  for (size_t i = 0; i < span; i++) {
+    const unsigned bit = 1u << (i % 8);
+    const int enabled = i < avl && (!masked || (mask_test_predicate[i/8] & bit));
+    const uint64_t expected = enabled ? count : UINT64_MAX;
+    for (unsigned b = 0; b < bytes; b++) {
+      if (iota_output[i*bytes+b] != (uint8_t)(expected >> (8*b))) {
+        printf("viota e%u/m%u VL=%lu masked=%d pattern=%u failed at element %lu byte %u\n",
+               sew, lmul, (unsigned long)avl, masked, pattern, (unsigned long)i, b);
+        num_failed++;
+        return;
+      }
+    }
+    if (enabled && (mask_test_source[i/8] & bit)) count++;
+  }
+}
+
+static void test_distributed_prefix(void) {
+  const size_t round = NR_LANES * NR_CLUSTERS;
+  const int failures_before = num_failed;
+  check_iota(9, 8, 1, 0, 0);
+  check_iota(0, 8, 1, 1, 2);
+  check_iota(1, 8, 1, 1, 2);
+  check_iota(5, 16, 1, 1, 1);
+  check_iota(round-1, 16, 1, 1, 1);
+  check_iota(round, 32, 1, 0, 1);
+  check_iota(round+1, 32, 1, 1, 1);
+  check_iota(2*round, 32, 1, 1, 1);     // Finish on the last cluster of round two.
+  check_iota(2*round+1, 32, 1, 0, 3);   // Cluster 0 must receive a count of 2*round.
+  check_iota(258, 8, 1, 0, 3);
+  check_iota(IotaRegisterE64+1, 64, 2, 1, 1);
+  check_iota(round+1, 16, 1, 1, 4);
+  if (num_failed == failures_before) printf("PASS viota distributed cases=12\n");
+}
 
 void TEST_CASE1() {
   VSET(1, e8, m1);
@@ -270,11 +355,16 @@ void TEST_CASE2() {
           30, 31, 31);
 }
 
+void TEST_CASE3() {
+  test_distributed_prefix();
+}
+
 int main(void) {
   INIT_CHECK();
   enable_vec();
   enable_fp();
   TEST_CASE1();
   TEST_CASE2();
+  TEST_CASE3();
   EXIT_CHECK();
 }

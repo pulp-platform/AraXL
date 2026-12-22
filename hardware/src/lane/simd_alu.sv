@@ -481,7 +481,7 @@ module simd_alu import ara_pkg::*; import rvv_pkg::*; #(
           endcase
 
         // Scalar move
-        VMVSX, VFMVSF: res = opa;
+        VMVNR, VMVSX, VFMVSF: res = opa;
 
         // Comparison instructions
         VMIN, VMINU, VMAX, VMAXU,

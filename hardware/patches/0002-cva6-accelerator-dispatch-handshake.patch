@@ -1,0 +1,18 @@
+diff --git a/core/acc_dispatcher.sv b/core/acc_dispatcher.sv
+index 94bbd74db..24efd88ef 100644
+--- a/core/acc_dispatcher.sv
++++ b/core/acc_dispatcher.sv
+@@ -249,9 +249,10 @@ module acc_dispatcher import ariane_pkg::*; import riscv::*; (
+   // Always ready to receive responses
+   assign acc_req_o.resp_ready = 1'b1;
+ 
+-  // Signal dispatched load/store to issue stage
+-  assign acc_ld_disp = acc_req_valid && (acc_insn_queue_o.operation == ACCEL_OP_LOAD);
+-  assign acc_st_disp = acc_req_valid && (acc_insn_queue_o.operation == ACCEL_OP_STORE);
++  // Transfer pending-memory accounting only when the request register accepts
++  // the instruction. VALID can remain asserted while that register is full.
++  assign acc_ld_disp = acc_insn_queue_pop && (acc_insn_queue_o.operation == ACCEL_OP_LOAD);
++  assign acc_st_disp = acc_insn_queue_pop && (acc_insn_queue_o.operation == ACCEL_OP_STORE);
+ 
+   /**************************
+    *  Accelerator commit    *

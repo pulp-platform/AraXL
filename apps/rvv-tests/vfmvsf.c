@@ -4,56 +4,50 @@
 //
 // Author: Matteo Perotti <mperotti@iis.ee.ethz.ch>
 
-#include "float_macros.h"
 #include "vector_macros.h"
 
-double scalar_16b;
-float scalar_32b;
-double scalar_64b;
+#define VFMV_S_F(VD, DATA) \
+  asm volatile ("fmv.d.x ft0, %0\n\tvfmv.s.f " #VD ", ft0" \
+                :: "r" (DATA) : "ft0", #VD, "memory")
 
 void TEST_CASE1() {
-  BOX_HALF_IN_DOUBLE(scalar_16b, 0xbb1e);
   VSET(16, e16, m1);
   VLOAD_16(v1, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8);
-  asm volatile("vfmv.s.f v1, %0" ::"f"(scalar_16b));
-  VCMP_U16(1, v1, *((uint16_t *)&scalar_16b));
+  VFMV_S_F(v1, UINT64_C(0xffffffffffffbb1e));
+  VCMP_U16(1, v1, 0xbb1e);
 
-  scalar_32b = 0xbe9451b0;
   VSET(16, e32, m1);
   VLOAD_32(v1, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8);
-  asm volatile("vfmv.s.f v1, %0" ::"f"(scalar_32b));
-  VCMP_U32(2, v1, *((uint32_t *)&scalar_32b));
+  VFMV_S_F(v1, UINT64_C(0xffffffffbe9451b0));
+  VCMP_U32(2, v1, 0xbe9451b0);
 
-  scalar_64b = 0xbfe8d9d3f67536d2;
-  VSET(16, e64, m1);
+  VSET(16, e64, m1, tu, mu);
   VLOAD_64(v1, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8);
-  asm volatile("vfmv.s.f v1, %0" ::"f"(scalar_64b));
-  VCMP_U64(3, v1, *((uint64_t *)&scalar_64b));
+  VFMV_S_F(v1, UINT64_C(0xbfe8d9d3f67536d2));
+  VCMP_U64(3, v1, UINT64_C(0xbfe8d9d3f67536d2), 2, 3, 4, 5, 6, 7, 8,
+           1, 2, 3, 4, 5, 6, 7, 8);
 }
 
 // Check special cases
 void TEST_CASE2() {
-  scalar_64b = 0xbfe8d9d3f67536d2;
   VSET(16, e64, m1);
   VLOAD_64(v1, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8);
   VSET(16, e64, m8);
-  asm volatile("vfmv.s.f v1, %0" ::"f"(scalar_64b));
+  VFMV_S_F(v1, UINT64_C(0xbfe8d9d3f67536d2));
   VSET(1, e64, m1);
-  VCMP_U64(4, v1, *((uint64_t *)&scalar_64b));
+  VCMP_U64(4, v1, UINT64_C(0xbfe8d9d3f67536d2));
 
-  scalar_64b = 0xbfe8d9d3f67536d2;
   VSET(16, e64, m1);
   VLOAD_64(v1, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8);
   VSET_ZERO(e64, m1);
-  asm volatile("vfmv.s.f v1, %0" ::"f"(scalar_64b));
+  VFMV_S_F(v1, UINT64_C(0xbfe8d9d3f67536d2));
   VSET(1, e64, m1);
   VCMP_U64(5, v1, 1);
 
-  scalar_64b = 0xbfe8d9d3f67536d2;
   VSET(16, e64, m1);
   VLOAD_64(v1, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8);
   VSET_ZERO(e64, m8);
-  asm volatile("vfmv.s.f v1, %0" ::"f"(scalar_64b));
+  VFMV_S_F(v1, UINT64_C(0xbfe8d9d3f67536d2));
   VSET(1, e64, m1);
   VCMP_U64(6, v1, 1);
 }
@@ -61,6 +55,7 @@ void TEST_CASE2() {
 int main(void) {
   INIT_CHECK();
   enable_vec();
+  enable_fp();
 
   TEST_CASE1();
   TEST_CASE2();

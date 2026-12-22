@@ -117,6 +117,8 @@ void TEST_CASE3(void) {
     asm volatile("vsetvli %0, %1, e8, m2, ta, ma" : "=r"(avl) : "r"(vl));
     asm volatile ("vle8.v v2, (%0)"::"r"(LONG_I8));
     asm volatile ("vslide1down.vx v8, v2, %0"::"r"(a));
+    asm volatile ("vslide1down.vx v8, v2, %0"::"r"(a));
+    asm volatile ("vslide1down.vx v8, v2, %0"::"r"(a));
     asm volatile ("vse8.v v8, (%0)"::"r"(res_8[i]));
 
     // check results
@@ -158,6 +160,8 @@ void TEST_CASE4(void) {
 
     asm volatile("vsetvli %0, %1, e16, m2, ta, ma" : "=r"(avl) : "r"(vl));
     asm volatile ("vle16.v v2, (%0)"::"r"(LONG_I16));
+    asm volatile ("vslide1down.vx v8, v2, %0"::"r"(a));
+    asm volatile ("vslide1down.vx v8, v2, %0"::"r"(a));
     asm volatile ("vslide1down.vx v8, v2, %0"::"r"(a));
     asm volatile ("vse16.v v8, (%0)"::"r"(res_16[i]));
 
@@ -201,6 +205,8 @@ void TEST_CASE5(void) {
     asm volatile("vsetvli %0, %1, e32, m2, ta, ma" : "=r"(avl) : "r"(vl));
     asm volatile ("vle32.v v2, (%0)"::"r"(LONG_I32));
     asm volatile ("vslide1down.vx v8, v2, %0"::"r"(a));
+    asm volatile ("vslide1down.vx v8, v2, %0"::"r"(a));
+    asm volatile ("vslide1down.vx v8, v2, %0"::"r"(a));
     asm volatile ("vse32.v v8, (%0)"::"r"(res_32[i]));
 
     // check results
@@ -243,6 +249,10 @@ void TEST_CASE6() {
 
     asm volatile("vsetvli %0, %1, e64, m2, ta, ma" : "=r"(avl) : "r"(vl));
     asm volatile ("vle64.v v2, (%0)"::"r"(&LONG_I64[0]));
+    // Test back to back slide instructions to ensure the state machine
+    // works as expected.
+    asm volatile ("vslide1down.vx v8, v2, %0"::"r"(a));
+    asm volatile ("vslide1down.vx v8, v2, %0"::"r"(a));
     asm volatile ("vslide1down.vx v8, v2, %0"::"r"(a));
     asm volatile ("vse64.v v8, (%0)"::"r"(res[i]));
 

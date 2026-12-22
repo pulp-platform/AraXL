@@ -61,6 +61,8 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     output logic                    sldu_completed_o,
     output logic                    sldu_pending_o,
     input  logic                    sldu_completed_sync_i,
+    output logic                    slide_phase_o,
+    input  logic                    slide_phase_ack_i,
 
     // Interface with Ring Interconnect
     output remote_data_t ring_data_o,
@@ -175,8 +177,21 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
   logic      [NrLanes-1:0]                     lane_mask_ready;
 
   // Mask unit scalar result variables
-  elen_t     result_scalar;
+  elen_t     result_scalar, result_scalar_d, result_scalar_q;
   logic      result_scalar_valid;
+
+  // Slide Unit results
+  logic      [NrLanes-1:0]                     sldu_result_req;
+  vid_t      [NrLanes-1:0]                     sldu_result_id;
+  vaddr_t    [NrLanes-1:0]                     sldu_result_addr;
+  elen_t     [NrLanes-1:0]                     sldu_result_wdata;
+  strb_t     [NrLanes-1:0]                     sldu_result_be;
+  logic      [NrLanes-1:0]                     sldu_result_gnt;
+  logic      [NrLanes-1:0]                     sldu_result_final_gnt;
+  logic                                        sldu_red_pending;
+  logic                                        sldu_red_completed, sldu_idle;
+  elen_t                                       vfirst_idx;
+  logic                                        broadcast_valid;
 
   ara_sequencer #(.NrLanes(NrLanes)) i_sequencer (
     .clk_i                 (clk_i                    ),
@@ -193,14 +208,15 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .pe_req_valid_o        (pe_req_valid             ),
     .pe_vinsn_running_o    (pe_vinsn_running         ),
     .pe_req_ready_i        (pe_req_ready             ),
+    .sldu_idle_i           (sldu_idle                ),
     .pe_resp_i             (pe_resp                  ),
     .alu_vinsn_done_i      (alu_vinsn_done[0]        ),
     .mfpu_vinsn_done_i     (mfpu_vinsn_done[0]       ),
     // Interface with the operand requesters
     .global_hazard_table_o (global_hazard_table      ),
     // Interface with the lane 0
-    .pe_scalar_resp_i      (pe_req.op inside{[VCPOP:VFIRST]} ? result_scalar : masku_operand[0][1]), // MaskB OpQueue
-    .pe_scalar_resp_valid_i(pe_req.op inside{[VCPOP:VFIRST]} ? result_scalar_valid : masku_operand_valid[0][1]), // MaskB OpQueue Valid
+    .pe_scalar_resp_i      (pe_req.op inside{[VCPOP:VFIRST], VREDSUM, VREDMIN} ? (pe_req.broadcast ? vfirst_idx : sldu_result_wdata[0]) : masku_operand[0][1]), // MaskB OpQueue
+    .pe_scalar_resp_valid_i(pe_req.op inside{[VCPOP:VFIRST], VREDSUM, VREDMIN} ? (pe_req.broadcast ? ((sldu_red_completed && broadcast_valid) | result_scalar_valid ) : (sldu_red_completed | result_scalar_valid)) : masku_operand_valid[0][1]), // MaskB OpQueue Valid
     .pe_scalar_resp_ready_o(pe_scalar_resp_ready     ),
     // Interface with the address generator
     .addrgen_ack_i         (addrgen_ack              ),
@@ -213,6 +229,19 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     masku_operand_ready_lane = masku_operand_ready_masku;
     // The scalar move fetches the data from lane 0 - MaskB OpQueue (idx == 1)
     masku_operand_ready_lane[0][1] = masku_operand_ready_masku[0][1] | pe_scalar_resp_ready;
+
+    result_scalar_d = result_scalar_q;
+    if (result_scalar_valid) begin
+      result_scalar_d = result_scalar;
+    end 
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      result_scalar_q <= '0;
+    end else begin
+      result_scalar_q <= result_scalar_d;
+    end
   end
 
   /////////////
@@ -245,16 +274,7 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
   strb_t     [NrLanes-1:0]                     ldu_result_be;
   logic      [NrLanes-1:0]                     ldu_result_gnt;
   logic      [NrLanes-1:0]                     ldu_result_final_gnt;
-  // Slide Unit
-  logic      [NrLanes-1:0]                     sldu_result_req;
-  vid_t      [NrLanes-1:0]                     sldu_result_id;
-  vaddr_t    [NrLanes-1:0]                     sldu_result_addr;
-  elen_t     [NrLanes-1:0]                     sldu_result_wdata;
-  strb_t     [NrLanes-1:0]                     sldu_result_be;
-  logic      [NrLanes-1:0]                     sldu_result_gnt;
-  logic      [NrLanes-1:0]                     sldu_result_final_gnt;
-  logic                                        sldu_red_pending;
-  logic                                        sldu_red_completed;
+
   // Mask Unit
   logic      [NrLanes-1:0]                     masku_result_req;
   vid_t      [NrLanes-1:0]                     masku_result_id;
@@ -340,7 +360,8 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
       .masku_result_final_gnt_o        (masku_result_final_gnt[lane]        ),
       .mask_i                          (mask[lane]                          ),
       .mask_valid_i                    (mask_valid[lane] & mask_valid_lane  ),
-      .mask_ready_o                    (lane_mask_ready[lane]               )
+      .mask_ready_o                    (lane_mask_ready[lane]               ),
+      .mask_result_scalar_i            ((lane == 0 || pe_req.op == VREDMIN) ? result_scalar_q : '0  )
     );
   end: gen_lanes
 
@@ -424,6 +445,9 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
 
   // Interface with the Mask Unit
   logic sldu_mask_ready;
+  iota_carry_t iota_tx;
+  vlen_cluster_t iota_rx;
+  logic iota_tx_valid, iota_tx_ready, iota_rx_valid, iota_rx_ready;
 
   sldu #(
     .NrLanes(NrLanes),
@@ -439,7 +463,10 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .pe_req_valid_i          (pe_req_valid                     ),
     .pe_vinsn_running_i      (pe_vinsn_running                 ),
     .pe_req_ready_o          (pe_req_ready[NrLanes+OffsetSlide]),
+    .idle_o                  (sldu_idle                        ),
     .pe_resp_o               (pe_resp[NrLanes+OffsetSlide]     ),
+    .vfirst_idx_o            (vfirst_idx                       ),
+    .broadcast_valid_o       (broadcast_valid                  ),
     // Interface with the lanes
     .sldu_operand_queue_valid_i  (sldu_addrgen_operand_valid   ),
     .sldu_red_operand_valid_i    (sldu_red_operand_valid       ),
@@ -459,6 +486,8 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .sldu_red_pending_o      (sldu_red_pending                 ),
     .sldu_red_completed_o    (sldu_red_completed               ),
     .sldu_completed_sync_i   (sldu_completed_sync_i            ),
+    .slide_phase_o           (slide_phase_o                    ),
+    .slide_phase_ack_i       (slide_phase_ack_i                ),
     // Interface with the Mask unit
     .mask_i                  (mask                             ),
     .mask_valid_i            (mask_valid                       ),
@@ -467,10 +496,16 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .sldu_ring_o             (ring_data_o), 
     .sldu_ring_valid_o       (ring_valid_o),
     .sldu_ring_ready_i       (ring_ready_i), 
-
     .sldu_ring_i             (ring_data_i),
     .sldu_ring_valid_i       (ring_valid_i),
-    .sldu_ring_ready_o       (ring_ready_o)
+    .sldu_ring_ready_o       (ring_ready_o),
+    // Interface with masku
+    .iota_tx_i               (iota_tx),
+    .iota_tx_valid_i         (iota_tx_valid),
+    .iota_tx_ready_o         (iota_tx_ready),
+    .iota_rx_o               (iota_rx),
+    .iota_rx_valid_o         (iota_rx_valid),
+    .iota_rx_ready_i         (iota_rx_ready)
   );
 
   assign sldu_completed_o = sldu_red_completed;
@@ -486,6 +521,8 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
   ) i_masku (
     .clk_i                   (clk_i                           ),
     .rst_ni                  (rst_ni                          ),
+    .cluster_id_i            (cluster_id_i                    ),
+    .num_clusters_i          (num_clusters_i                  ),
     // Interface with the main sequencer
     .pe_req_i                (pe_req                          ),
     .pe_req_valid_i          (pe_req_valid                    ),
@@ -505,6 +542,13 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .masku_result_be_o       (masku_result_be                 ),
     .masku_result_gnt_i      (masku_result_gnt                ),
     .masku_result_final_gnt_i(masku_result_final_gnt          ),
+    // Interface with sldu
+    .iota_tx_o               (iota_tx),
+    .iota_tx_valid_o         (iota_tx_valid),
+    .iota_tx_ready_i         (iota_tx_ready),
+    .iota_rx_i               (iota_rx),
+    .iota_rx_valid_i         (iota_rx_valid),
+    .iota_rx_ready_o         (iota_rx_ready),
     // Interface with the VFUs
     .mask_o                  (mask                            ),
     .mask_valid_o            (mask_valid                      ),

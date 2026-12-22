@@ -316,6 +316,7 @@ module valu import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::idx_width;
   // When the workload is unbalanced, some lanes can start the operation with a zeroed commit counter
   // In this case, the ALU should NOT commit until the inter-lanes phase is over
   logic prevent_commit;
+  logic retire_scalar_result;
 
   logic sldu_red_completed_d, sldu_red_completed_q;
 
@@ -393,6 +394,14 @@ module valu import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::idx_width;
 
   // Remaining elements of the current instruction in the issue phase
   vlen_t issue_cnt_d, issue_cnt_q;
+  vlen_t whole_move_word_offset;
+  logic [3:0] whole_move_prestart;
+  logic [2:0] whole_move_word_shift;
+  assign whole_move_word_shift = int'(EW64) - int'(vinsn_issue_q.vtype.vsew);
+  assign whole_move_word_offset = vinsn_issue_q.op == VMVNR ?
+    vinsn_issue_q.vstart >> whole_move_word_shift : '0;
+  assign whole_move_prestart = (vinsn_issue_q.op == VMVNR && issue_cnt_q == vinsn_issue_q.vl) ?
+    4'(vinsn_issue_q.vstart & ((1 << whole_move_word_shift) - 1)) : '0;
   // Remaining elements of the current instruction in the commit phase
   vlen_t commit_cnt_d, commit_cnt_q;
 
@@ -467,11 +476,14 @@ module valu import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::idx_width;
 
               // Store the result in the result queue
               result_queue_d[result_queue_write_pnt_q].wdata = result_queue_q[result_queue_write_pnt_q].wdata | valu_result;
-              result_queue_d[result_queue_write_pnt_q].addr  = vaddr(vinsn_issue_q.vd, NrLanes) + ((vinsn_issue_q.vl - issue_cnt_q) >> (int'(EW64) - vinsn_issue_q.vtype.vsew));
+              result_queue_d[result_queue_write_pnt_q].addr = vaddr(vinsn_issue_q.vd, NrLanes) +
+                whole_move_word_offset + ((vinsn_issue_q.vl - issue_cnt_q) >> (int'(EW64) - vinsn_issue_q.vtype.vsew));
               result_queue_d[result_queue_write_pnt_q].id    = vinsn_issue_q.id;
               result_queue_d[result_queue_write_pnt_q].mask  = vinsn_issue_q.vfu == VFU_MaskUnit;
               if (!narrowing(vinsn_issue_q.op) || !narrowing_select_q)
-                result_queue_d[result_queue_write_pnt_q].be = be(element_cnt, vinsn_issue_q.vtype.vsew) & (vinsn_issue_q.vm || vinsn_issue_q.op inside {VMERGE, VADC, VSBC} ? {StrbWidth{1'b1}} : mask_i);
+                result_queue_d[result_queue_write_pnt_q].be = be(element_cnt, vinsn_issue_q.vtype.vsew) &
+                  ~be(whole_move_prestart, vinsn_issue_q.vtype.vsew) &
+                  (vinsn_issue_q.vm || vinsn_issue_q.op inside {VMERGE, VADC, VSBC} ? {StrbWidth{1'b1}} : mask_i);
 
               // Is this a narrowing instruction?
               if (narrowing(vinsn_issue_q.op)) begin
@@ -727,8 +739,16 @@ module valu import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::idx_width;
     //////////////////////////////////
 
     alu_result_wdata_o = result_queue_q[result_queue_read_pnt_q].wdata;
+    retire_scalar_result = 1'b0;
     if (alu_state_q == NO_REDUCTION || (alu_state_q == SIMD_REDUCTION && simd_red_cnt_q == simd_red_cnt_max_q)) begin
       alu_result_req_o = result_queue_valid_q[result_queue_read_pnt_q] & ((alu_state_q == SIMD_REDUCTION) || !result_queue_q[result_queue_read_pnt_q].mask);
+      // Internal scalar-mask reductions have no vector destination. Retire
+      // their buffered result without a VRF request, even under VRF backpressure.
+      // The commit entry owns this result; the live request may already differ.
+      if (is_reduction(vinsn_commit.op) && !vinsn_commit.use_vd) begin
+        retire_scalar_result = result_queue_valid_q[result_queue_read_pnt_q];
+        alu_result_req_o = 1'b0;
+      end
     end else begin
       alu_result_req_o = 1'b0;
     end
@@ -742,7 +762,7 @@ module valu import ara_pkg::*; import rvv_pkg::*; import cf_math_pkg::idx_width;
 
     // Received a grant from the VRF.
     // Deactivate the request.
-    if (alu_result_gnt_i || mask_operand_gnt) begin
+    if (alu_result_gnt_i || mask_operand_gnt || retire_scalar_result) begin
       result_queue_valid_d[result_queue_read_pnt_q] = 1'b0;
       result_queue_d[result_queue_read_pnt_q]       = '0;
 

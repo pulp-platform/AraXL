@@ -174,6 +174,7 @@ checkout: $(BENDER)
 	echo "Applying patches..."
 	git -C "$(ROOT_DIR)/deps/axi" apply "$(ARA_DIR)/patches/AraXL-64L.patch"
 	git -C "$(ROOT_DIR)/deps/tech_cells_generic" apply "$(ARA_DIR)/hardware/patches/0001-tech-cells-generic-sram.patch"
+	git -C "$(ROOT_DIR)/deps/ariane" apply "$(ARA_DIR)/hardware/patches/0002-cva6-accelerator-dispatch-handshake.patch"
 
 # Library
 .PHONY: lib
@@ -273,7 +274,8 @@ $(tests): rv%: $(app_path)/rv%
 
 # CI
 cluster_configs ?= 2 4
-ci_timeout ?= 600
+# Extended mask applications need longer at larger cluster counts.
+ci_timeout ?= 3600
 ci_build_timeout ?= 1800
 ci_questa_sim_time ?= 100ms
 ci_verilator_max_cycles ?= 100000000

@@ -96,11 +96,17 @@ module lane import ara_pkg::*; import rvv_pkg::*; #(
     input  strb_t                                          masku_result_be_i,
     output logic                                           masku_result_gnt_o,
     output logic                                           masku_result_final_gnt_o,
+    input  elen_t                                          mask_result_scalar_i,
     // Interface between the Mask unit and the VFUs
     input  strb_t                                          mask_i,
     input  logic                                           mask_valid_i,
     output logic                                           mask_ready_o
   );
+
+  // Workaround to support STRUCT_PORT for hierarchical verilation
+  // To remove if not necessary for later verilator versions
+  pe_req_t pe_req;
+  assign pe_req = pe_req_i;
 
   /////////////////
   //  Spill Reg  //
@@ -139,14 +145,16 @@ module lane import ara_pkg::*; import rvv_pkg::*; #(
   logic                                       mfpu_ready;
   logic                 [NrVInsn-1:0]         mfpu_vinsn_done;
 
-  lane_sequencer #(.NrLanes(NrLanes)) i_lane_sequencer (
+  lane_sequencer #(
+    .NrLanes    (NrLanes)
+    ) i_lane_sequencer (
     .clk_i                  (clk_i                ),
     .rst_ni                 (rst_ni               ),
     .lane_id_i              (lane_id_i            ),
     .cluster_id_i           (cluster_id_i         ),
     .num_clusters_i         (num_clusters_i       ),
     // Interface with the main sequencer
-    .pe_req_i               (pe_req_i             ),
+    .pe_req_i               (pe_req               ),
     .pe_req_valid_i         (pe_req_valid_i       ),
     .pe_vinsn_running_i     (pe_vinsn_running_i   ),
     .pe_req_ready_o         (pe_req_ready_o       ),
@@ -272,6 +280,7 @@ module lane import ara_pkg::*; import rvv_pkg::*; #(
 
   // Interface with the operand queues
   elen_t [NrOperandQueues-1:0] vrf_operand;
+  elen_t [NrOperandQueues-1:0] vrf_operand_out;
   logic  [NrOperandQueues-1:0] vrf_operand_valid;
 
   vector_regfile #(
@@ -311,6 +320,26 @@ module lane import ara_pkg::*; import rvv_pkg::*; #(
 
   logic sldu_operand_opqueues_ready;
   logic sldu_addrgen_operand_opqueues_valid;
+
+  elen_t [1:0] mask_result_broadcast_d, mask_result_broadcast_q;
+
+  always_comb begin
+    mask_result_broadcast_d = mask_result_broadcast_q;
+    if (pe_req.op == VCPOP) begin
+      mask_result_broadcast_d[0] = '0;
+    end else if (pe_req.op == VFIRST) begin
+      mask_result_broadcast_d[0] = {1'b0, {($bits(mask_result_broadcast_d[0])-1){1'b1}}};
+    end
+    mask_result_broadcast_d[1] = mask_result_scalar_i;
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin: p_result_broadcast_ff
+    if (!rst_ni) begin
+      mask_result_broadcast_q <= '0;
+    end else begin
+      mask_result_broadcast_q <= mask_result_broadcast_d;
+    end
+  end : p_result_broadcast_ff
 
   operand_queues_stage #(
     .NrLanes   (NrLanes   ),
@@ -417,7 +446,7 @@ module lane import ara_pkg::*; import rvv_pkg::*; #(
     .sldu_red_completed_i (sldu_red_completed_i                   ),
     // Interface with the operand queues
     // ALU
-    .alu_operand_i        (alu_operand                            ),
+    .alu_operand_i        (pe_req.is_mask_instr ? mask_result_broadcast_d : alu_operand),
     .alu_operand_valid_i  (alu_operand_valid                      ),
     .alu_operand_ready_o  (alu_operand_ready                      ),
     // Multiplier/FPU

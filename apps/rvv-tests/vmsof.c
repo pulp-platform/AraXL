@@ -5,6 +5,7 @@
 // Author: Matheus Cavalcante <matheusd@iis.ee.ethz.ch>
 //         Basile Bougenot <bbougenot@student.ethz.ch>
 
+#include "mask_test.h"
 #include "vector_macros.h"
 
 void TEST_CASE1() {
@@ -33,11 +34,36 @@ void TEST_CASE2() {
   VCMP_U8(3, v2, 0x10, 0);
 }
 
+static void vmsof_execute(unsigned masked, unsigned source_reg) {
+  if (source_reg == 31) {
+    if (masked)
+      asm volatile("vmsof.m v16, v31, v0.t" ::: "v16", "memory");
+    else
+      asm volatile("vmsof.m v16, v31" ::: "v16", "memory");
+  } else {
+    if (masked)
+      asm volatile("vmsof.m v16, v8, v0.t" ::: "v16", "memory");
+    else
+      asm volatile("vmsof.m v16, v8" ::: "v16", "memory");
+  }
+}
+
+static uint64_t vmsof_reference(size_t base, size_t first, size_t vl) {
+  return first < vl && first >= base && first - base < 64
+             ? UINT64_C(1) << (first - base)
+             : 0;
+}
+
+void TEST_CASE3(void) {
+  num_failed += mask_test_prefix_run("VMSOF", vmsof_execute, vmsof_reference);
+}
+
 int main(void) {
   INIT_CHECK();
   enable_vec();
   enable_fp();
   TEST_CASE1();
   TEST_CASE2();
+  TEST_CASE3();
   EXIT_CHECK();
 }
