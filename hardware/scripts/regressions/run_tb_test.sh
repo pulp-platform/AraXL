@@ -29,7 +29,7 @@ register_test() {
 
 register_test align_stage ara hardware/src/vlsu/align_stage.sv \
   'PASS align transition: C=%s stall=0' 'PASS align transition: C=2 stall=1'
-register_test axi_inval_filter axi hardware/src/axi_inval_filter.sv \
+register_test axi_inval_filter_local axi hardware/src/axi_inval_filter_local.sv \
   'PASS AXI invalidation: C=%s '
 register_test global_ldst ara hardware/src/vlsu/global_ldst.sv \
   'PASS indexed read backpressure: C=%s '
@@ -37,7 +37,7 @@ register_test shuffle_stage ara hardware/src/vlsu/shuffle_stage.sv \
   $'PASS mask transfers: C=%s,\nPASS store transitions: C=%s,' 'SHUFFLE STAGE REGRESSION PASS'
 register_test ara_dispatcher ara hardware/src/ara_dispatcher.sv \
   $'RESHUFFLE DISPATCHER PASS C=%s\nPASS runtime clusters: C=%s ' 'ARA DISPATCHER REGRESSION PASS' '-Wno-ENUMVALUE'
-register_test acc_dispatcher ara hardware/deps/ariane/core/acc_dispatcher.sv \
+register_test acc_dispatcher ara 'hardware/deps/cva6/core/acc_dispatcher.sv hardware/deps/cva6/core/cva6_fifo_v3.sv' \
   'PASS accelerator dispatch: stall_cycles=%s '
 register_test masku ara hardware/src/masku/masku.sv \
   $'PASS masku: C=%s scalar_cases=1064 prefix_cases=480\nPASS iota MASKU: C=%s cases=32\nPASS vid MASKU: C=%s cases=24' 'MASKU REGRESSION PASS'
@@ -85,12 +85,11 @@ sources=(
 if [[ ${package_groups[$test]} == ara ]]; then
   sources+=(
     hardware/deps/fpnew/src/fpnew_pkg.sv
-    hardware/deps/ariane/core/include/cv64a6_imafdcv_sv39_config_pkg.sv
-    hardware/deps/ariane/core/include/riscv_pkg.sv
-    hardware/deps/ariane/common/local/rvfi/rvfi_pkg.sv
-    hardware/deps/ariane/core/include/ariane_dm_pkg.sv
-    hardware/deps/ariane/core/include/ariane_pkg.sv
-    hardware/deps/ariane/core/include/acc_pkg.sv
+    hardware/deps/cva6/core/include/config_pkg.sv
+    hardware/deps/cva6/core/include/cv64a6_imafdcv_sv39_config_pkg.sv
+    hardware/deps/cva6/core/include/riscv_pkg.sv
+    hardware/deps/cva6/core/include/ariane_pkg.sv
+    hardware/deps/cva6/core/include/build_config_pkg.sv
     hardware/include/rvv_pkg.sv
     hardware/include/ara_pkg.sv
   )
@@ -109,6 +108,7 @@ if [[ $simulator == questa ]]; then
     +define+VLEN=4096 +define+ARIANE_ACCELERATOR_PORT=1 +define+COMMON_CELLS_ASSERTS_OFF \
     "+incdir+$repo_root/hardware/deps/common_cells/include" \
     "+incdir+$repo_root/hardware/deps/axi/include" \
+    "+incdir+$repo_root/hardware/include" \
     -y "$repo_root/hardware/deps/common_cells/src" +libext+.sv \
     -l "$build_dir/compile.log" "${sources[@]}"
 
@@ -143,6 +143,7 @@ else
     "${defines[@]}" \
     -I"$repo_root/hardware/deps/common_cells/include" \
     -I"$repo_root/hardware/deps/axi/include" \
+    -I"$repo_root/hardware/include" \
     -y "$repo_root/hardware/deps/common_cells/src" \
     --top-module "${test}_tb" --Mdir "$build_dir" "${sources[@]}" \
     2>&1 | tee "$build_dir/compile.log"

@@ -8,7 +8,7 @@
 
 import "DPI-C" function void read_elf (input string filename);
 import "DPI-C" function byte get_section (output longint address, output longint len);
-import "DPI-C" context function byte read_section(input longint address, inout byte buffer[]);
+import "DPI-C" context function void read_section(input longint address, inout byte buffer[]);
 
 `define STRINGIFY(x) `"x`"
 
@@ -126,7 +126,7 @@ module ara_tb;
         automatic int nwords = (length + AxiWideBeWidth - 1)/AxiWideBeWidth;
         $display("Loading section %x of length %x", address, length);
         buffer = new[nwords * AxiWideBeWidth];
-        void'(read_section(address, buffer));
+        read_section(address, buffer);
         // Initializing memories
         for (int w = 0; w < nwords; w++) begin
           mem_row = '0;

@@ -2,10 +2,22 @@
 // Solderpad Hardware License, Version 0.51, see LICENSE for details.
 // SPDX-License-Identifier: SHL-0.51
 
+`include "ara/intf_typedef.svh"
+
+package ara_dispatcher_tb_pkg;
+  localparam config_pkg::cva6_cfg_t CVA6Cfg =
+      build_config_pkg::build_config(cva6_config_pkg::cva6_cfg);
+  `CVA6_TYPEDEF_EXCEPTION(exception_t, CVA6Cfg)
+  `CVA6_INTF_TYPEDEF_ACC_REQ(accelerator_req_t, CVA6Cfg, fpnew_pkg::roundmode_e)
+  `CVA6_INTF_TYPEDEF_ACC_RESP(accelerator_resp_t, CVA6Cfg, exception_t)
+  `ARA_TYPEDEF_RESP(ara_resp_t, exception_t)
+endpackage
+
 // Reshuffling, mask decode and runtime configuration share one DUT target.
 module ara_dispatcher_reshuffle_case(output logic done = 0);
   import ara_pkg::*;
   import rvv_pkg::*;
+  import ara_dispatcher_tb_pkg::*;
 
   logic clk = 0, rst_n = 0;
   always #5 clk = ~clk;
@@ -22,7 +34,11 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
   logic store_complete = 0, rs_load_complete = 0;
   logic store_pending = 0;
 
-  ara_dispatcher #(.NrLanes(4)) dut (
+  ara_dispatcher #(
+    .NrLanes(4), .CVA6Cfg(CVA6Cfg),
+    .accelerator_req_t(accelerator_req_t), .accelerator_resp_t(accelerator_resp_t),
+    .ara_req_t(ara_req_t), .ara_resp_t(ara_resp_t)
+  ) dut (
     .clk_i(clk), .rst_ni(rst_n), .num_clusters_i(log_clusters),
     .cluster_id_i(cluster_id), .acc_req_i(req), .acc_resp_o(resp),
     .ara_req_o(backend_req), .ara_req_valid_o(backend_valid),
@@ -42,13 +58,13 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
   task automatic configure(input int vl, input vew_e width);
     @(negedge clk);
     // vsetvli x5, x1, e<width>, m8, ta, ma.
-    req.insn.instr = ((32'hc3 | (32'(width) << 3)) << 20) |
+    req.insn = ((32'hc3 | (32'(width) << 3)) << 20) |
                      (32'b1 << 15) | (7 << 12) | (5 << 7) | 32'h57;
     req.rs1 = 64'(vl);
     req.req_valid = 1;
     req.resp_ready = 1;
     #1;
-    if (!resp.req_ready || resp.error || resp.result != 64'(vl))
+    if (!resp.req_ready || resp.exception.valid || resp.result != 64'(vl))
       $fatal(1, "Configuration failed VL=%0d EW=%0d", vl, width);
     @(posedge clk);
     @(negedge clk);
@@ -65,7 +81,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     rst_n = 1;
 
     configure(8, EW8);
-    req.insn.instr = vle(EW8, 0);
+    req.insn = vle(EW8, 0);
     req.req_valid = 1;
     @(posedge clk);
     @(negedge clk);
@@ -77,10 +93,10 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
 
     configure(8, EW64);
     // vfmv.v.f v16, f0. The instruction encodes zero in its unused vs2 field.
-    req.insn.instr = 32'h5e005857;
+    req.insn = 32'h5e005857;
     req.req_valid = 1;
     #1;
-    if (!resp.req_ready || resp.error || dut.reshuffle_req_d != 0 ||
+    if (!resp.req_ready || resp.exception.valid || dut.reshuffle_req_d != 0 ||
         dut.ara_req_d.use_vs2 || !dut.ara_req_d.use_scalar_op)
       $fatal(1, "vfmv.v.f requested a vector source or reshuffle");
     @(negedge clk);
@@ -97,7 +113,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     repeat (2) @(negedge clk);
     rst_n = 1;
     // vsetvli x5, x1, e128, m1, ta, ma
-    req.insn.instr = (32'he0 << 20) | (1 << 15) | (7 << 12) | (5 << 7) | 32'h57;
+    req.insn = (32'he0 << 20) | (1 << 15) | (7 << 12) | (5 << 7) | 32'h57;
     req.rs1 = 1;
     req.req_valid = 1;
     req.resp_ready = 1;
@@ -126,25 +142,25 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     // Seed the register's EEW through real decoded instructions. Every cluster
     // gets four elements; no forced internal dispatcher state is needed.
     configure(4 * clusters, old_width);
-    req.insn.instr = vle(old_width);
+    req.insn = vle(old_width);
     req.req_valid = 1;
     #1;
-    if (resp.error) $fatal(1, "Seed load rejected");
+    if (resp.exception.valid) $fatal(1, "Seed load rejected");
     @(posedge clk);
     @(negedge clk);
     backend_resp_valid = 1;
     #1;
-    if (!resp.req_ready || resp.error) $fatal(1, "Seed load not acknowledged");
+    if (!resp.req_ready || resp.exception.valid) $fatal(1, "Seed load not acknowledged");
     @(posedge clk);
     @(negedge clk);
     backend_resp_valid = 0;
     req.req_valid = 0;
 
     configure(vl, width);
-    req.insn.instr = vle(width);
+    req.insn = vle(width);
     req.req_valid = 1;
     #1;
-    if (resp.error || dut.reshuffle_req_d[0] != expect_reshuffle)
+    if (resp.exception.valid || dut.reshuffle_req_d[0] != expect_reshuffle)
       $fatal(1, "C=%0d cluster=%0d EW=%0d VL=%0d: expected reshuffle=%0d, got=%0d",
              clusters, cluster, width, vl, expect_reshuffle, dut.reshuffle_req_d[0]);
     if (expect_reshuffle && (resp.req_ready || resp.load_complete))
@@ -170,11 +186,11 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
 
     configure(1, EW8);
     // vlm.v/vsm.v v0, (x1)
-    req.insn.instr = (32'b1 << 25) | (32'hb << 20) | (32'b1 << 15) |
+    req.insn = (32'b1 << 25) | (32'hb << 20) | (32'b1 << 15) |
                      (store ? 32'h27 : 32'h07);
     req.req_valid = 1;
     #1;
-    if (resp.error || dut.ara_req_valid_d != (cluster == 0))
+    if (resp.exception.valid || dut.ara_req_valid_d != (cluster == 0))
       $fatal(1, "C=%0d cluster=%0d unexpected mask transfer participation", clusters, cluster);
     if (cluster == 0 && (!dut.ara_req_d.use_eew1 || dut.ara_req_d.vl != 1 ||
                          dut.ara_req_d.vl_cluster != 1))
@@ -270,7 +286,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     rst_n = 1;
     for (int r = 0; r <= (prefix ? 16 : 8); r += 8) begin
       configure(4 * clusters, seed_width);
-      req.insn.instr = vle(seed_width, 5'(r));
+      req.insn = vle(seed_width, 5'(r));
       req.req_valid = 1;
       @(negedge clk);
       backend_resp_valid = 1;
@@ -280,7 +296,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     end
     configure(1, EW8);
     // vcpop.m or vfirst.m x5, v8, v0.t
-    req.insn.instr = ((prefix ? 32'h14 : 32'h10) << 26) | (8 << 20) |
+    req.insn = ((prefix ? 32'h14 : 32'h10) << 26) | (8 << 20) |
                     ((prefix != 0 ? prefix : first ? 17 : 16) << 15) |
                     (2 << 12) | ((prefix ? 16 : 5) << 7) | 32'h57;
     store_pending = delay_store;
@@ -293,7 +309,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     req.req_valid = 0;
     configure(4 * clusters, store_width);
     // Store v8 at the requested ordinary element width.
-    req.insn.instr = vle(store_width, 8) | 32'h20;
+    req.insn = vle(store_width, 8) | 32'h20;
     store_pending = delay_store;
     req.req_valid = 1;
     if (delay_store) hold_layout_for_store(clusters, cluster);
@@ -318,7 +334,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
 
     configure(4 * clusters, mask_width);
     for (int reg_index = 0; reg_index <= (scalar_slide ? 0 : 8); reg_index += 8) begin
-      req.insn.instr = vle(mask_width, 5'(reg_index));
+      req.insn = vle(mask_width, 5'(reg_index));
       req.req_valid = 1;
       @(negedge clk);
       backend_resp_valid = 1;
@@ -329,7 +345,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
 
     configure(3, EW32);
     // vslideup.vx or vfslide1down.vf v16, v8, x1/f1, v0.t.
-    req.insn.instr = ((scalar_slide ? 15 : 14) << 26) | (8 << 20) | (1 << 15) |
+    req.insn = ((scalar_slide ? 15 : 14) << 26) | (8 << 20) | (1 << 15) |
                      ((scalar_slide ? 5 : 4) << 12) | (16 << 7) | 32'h57;
     req.rs1 = 1;
     req.req_valid = 1;
@@ -339,7 +355,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     // The generic slide also needs its data source converted to the selected SEW.
     if (!scalar_slide) finish_layout_reshuffle(clusters, 8, mask_width, EW32);
     #1;
-    if (!resp.req_ready || resp.error)
+    if (!resp.req_ready || resp.exception.valid)
       $fatal(1, "Slide did not resume after the mask reload C=%0d c=%0d", clusters, cluster);
     @(posedge clk);
     #1;
@@ -353,7 +369,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     @(negedge clk);
     req.req_valid = 1;
     #1;
-    if (!resp.req_ready || resp.error)
+    if (!resp.req_ready || resp.exception.valid)
       $fatal(1, "Slide requested another conversion for packed v0 C=%0d c=%0d", clusters, cluster);
     @(negedge clk);
     req.req_valid = 0;
@@ -372,7 +388,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     rst_n = 1;
     for (int r = 0; r <= 8; r += 8) begin
       configure(4 * clusters, EW32);
-      req.insn.instr = vle(EW32, 5'(r));
+      req.insn = vle(EW32, 5'(r));
       req.req_valid = 1;
       @(negedge clk);
       backend_resp_valid = 1;
@@ -382,7 +398,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     end
     configure(4 * clusters, EW16);
     // vadd.vv v8, v8, v0
-    req.insn.instr = (32'b1 << 25) | (8 << 20) | (8 << 7) | 32'h57;
+    req.insn = (32'b1 << 25) | (8 << 20) | (8 << 7) | 32'h57;
     req.req_valid = 1;
     finish_layout_reshuffle(clusters, 8, EW32, EW16);
     finish_layout_reshuffle(clusters, 8, EW16, EW16);
@@ -404,7 +420,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     rst_n = 1;
     configure(4*clusters, EW8);
     // Uninitialized register metadata avoids a conversion in this phase test.
-    req.insn.instr = (32'h10 << 26) | (1 << 25) | (8 << 20) |
+    req.insn = (32'h10 << 26) | (1 << 25) | (8 << 20) |
                     ((first ? 17 : 16) << 15) | (2 << 12) | (5 << 7) | 32'h57;
     req.req_valid = 1;
     @(negedge clk);
@@ -461,7 +477,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     rst_n = 1;
     configure(4*clusters, EW8);
     // Selected first-hit instruction: vd, v8
-    req.insn.instr = (32'h14 << 26) | (32'(!masked) << 25) | (8 << 20) |
+    req.insn = (32'h14 << 26) | (32'(!masked) << 25) | (8 << 20) |
                     (32'(kind) << 15) | (2 << 12) | (32'(vd) << 7) | 32'h57;
     req.req_valid = 1;
     @(negedge clk);
@@ -511,19 +527,19 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     configure(4*clusters, EW8);
     if (scenario == 2) begin
       // csrrw x0, vstart, x1
-      req.insn.instr = (32'h008 << 20) | (1 << 15) | (1 << 12) | 32'h73;
+      req.insn = (32'h008 << 20) | (1 << 15) | (1 << 12) | 32'h73;
       req.rs1 = 1;
       req.req_valid = 1;
       @(negedge clk);
       req.req_valid = 0;
     end
     // Destination overlaps source, masked destination v0, or nonzero vstart.
-    req.insn.instr = (32'h14 << 26) | (32'(scenario != 1) << 25) |
+    req.insn = (32'h14 << 26) | (32'(scenario != 1) << 25) |
                     (8 << 20) | (32'(kind) << 15) | (2 << 12) |
                     (32'(scenario == 0 ? 8 : scenario == 1 ? 0 : 16) << 7) | 32'h57;
     req.req_valid = 1;
     #1;
-    if (!resp.req_ready || !resp.resp_valid || !resp.error ||
+    if (!resp.req_ready || !resp.resp_valid || !resp.exception.valid ||
         dut.ara_req_valid_d || dut.mask_instr_cnt_d != 0)
       $fatal(1, "First-hit mask accepted illegal scenario %0d", scenario);
     @(negedge clk);
@@ -541,7 +557,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     rst_n = 1;
     configure(4*clusters+1, EW32);
     // viota.m v16, v1, v0.t. A single mask source is legal at any LMUL.
-    req.insn.instr = (32'h14 << 26) | (1 << 20) | (16 << 15) | (2 << 12) | (16 << 7) | 32'h57;
+    req.insn = (32'h14 << 26) | (1 << 20) | (16 << 15) | (2 << 12) | (16 << 7) | 32'h57;
     req.req_valid = 1;
     backend_idle = 0;
     repeat (3) begin
@@ -561,23 +577,25 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     end
     backend_idle = 1;
     #1;
-    if (!resp.req_ready || !resp.resp_valid || resp.error) $fatal(1,"Iota did not retire");
+    if (!resp.req_ready || !resp.resp_valid || resp.exception.valid) $fatal(1,"Iota did not retire");
     @(negedge clk);
     req.req_valid = 0;
 
     for (int kind = 0; kind < 4; kind++) begin
       if (kind == 3) begin
-        req.insn.instr = (32'h008 << 20) | (1 << 15) | (1 << 12) | 32'h73;
+        req.insn = (32'h008 << 20) | (1 << 15) | (1 << 12) | 32'h73;
         req.rs1 = 1;
         req.req_valid = 1;
         @(negedge clk);
       end
-      req.insn.instr = (32'h14 << 26) | (32'(kind != 2) << 25) |
+      req.insn = (32'h14 << 26) | (32'(kind != 2) << 25) |
                        (32'(kind == 0 ? 21 : 1) << 20) | (16 << 15) | (2 << 12) |
                        (32'(kind == 1 ? 17 : kind == 2 ? 0 : 16) << 7) | 32'h57;
       req.req_valid = 1;
       #1;
-      if (!resp.req_ready || !resp.resp_valid || !resp.error || dut.ara_req_valid_d)
+      if (!resp.req_ready || !resp.resp_valid || !resp.exception.valid ||
+          resp.exception.cause != riscv::ILLEGAL_INSTR || resp.exception.tval != 64'(req.insn) ||
+          dut.ara_req_valid_d)
         $fatal(1,"Iota accepted illegal encoding kind=%0d",kind);
       @(negedge clk);
       req.req_valid = 0;
@@ -604,7 +622,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     first_dest_reg = 16 + start_index / (VLENB * clusters);
     configure(4*clusters, EW8);
     // Seed the first register touched by VID in packed mask layout with vlm.v.
-    req.insn.instr = (32'b1 << 25) | (32'hb << 20) | (1 << 15) | (first_dest_reg << 7) | 32'h07;
+    req.insn = (32'b1 << 25) | (32'hb << 20) | (1 << 15) | (first_dest_reg << 7) | 32'h07;
     req.req_valid = 1;
     @(negedge clk);
     backend_resp_valid = 1;
@@ -613,7 +631,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     req.req_valid = 0;
 
     configure(start_index+4*clusters+1, EW8);
-    req.insn.instr = (32'h008 << 20) | (1 << 15) | (1 << 12) | 32'h73;
+    req.insn = (32'h008 << 20) | (1 << 15) | (1 << 12) | 32'h73;
     req.rs1 = 64'(start_index);
     req.req_valid = 1;
     @(negedge clk);
@@ -622,16 +640,18 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     // vd=v0 are all reserved. A trap must preserve the pending vstart value.
     vid_encoding = (32'h14 << 26) | (17 << 15) | (2 << 12) | 32'h57;
     for (int kind = 0; kind < 3; kind++) begin
-      req.insn.instr = vid_encoding | (kind == 0 ? (1 << 20) | (16 << 7) :
+      req.insn = vid_encoding | (kind == 0 ? (1 << 20) | (16 << 7) :
         kind == 1 ? (17 << 7) : 0);
       #1;
-      if (!resp.req_ready || !resp.resp_valid || !resp.error || dut.ara_req_valid_d)
+      if (!resp.req_ready || !resp.resp_valid || !resp.exception.valid ||
+          resp.exception.cause != riscv::ILLEGAL_INSTR || resp.exception.tval != 64'(req.insn) ||
+          dut.ara_req_valid_d)
         $fatal(1,"VID accepted reserved encoding kind=%0d",kind);
       @(negedge clk);
       if (dut.vstart_q != start_index) $fatal(1,"Illegal VID modified vstart");
     end
 
-    req.insn.instr = vid_encoding | (16 << 7);
+    req.insn = vid_encoding | (16 << 7);
     finish_layout_reshuffle(clusters, first_dest_reg, EW8_MASK, EW8);
     if (dut.vstart_q != start_index) $fatal(1,"VID lost vstart during destination reshuffle");
     @(negedge clk);
@@ -648,7 +668,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     end
     backend_idle = 1;
     #1;
-    if (!resp.req_ready || !resp.resp_valid || resp.error) $fatal(1,"VID did not retire");
+    if (!resp.req_ready || !resp.resp_valid || resp.exception.valid) $fatal(1,"VID did not retire");
     @(negedge clk);
     req.req_valid = 0;
     if (dut.vstart_q != 0) $fatal(1,"VID did not clear vstart");
@@ -667,7 +687,7 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     rst_n = 1;
     configure(0, EW64);
     // vmv.x.s x5, v8 must read one element even at VL=0.
-    req.insn.instr = (32'h10 << 26) | (1 << 25) | (8 << 20) | (2 << 12) | (5 << 7) | 32'h57;
+    req.insn = (32'h10 << 26) | (1 << 25) | (8 << 20) | (2 << 12) | (5 << 7) | 32'h57;
     req.req_valid = 1;
     @(negedge clk);
     if (!backend_valid || backend_req.op != VMVXS || backend_req.vl != 1 || resp.req_ready)
@@ -686,11 +706,11 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
       cluster_id = id_cluster_t'(c);
       configure(4*clusters+1, EW64);
       for (int fp = 0; fp < 2; fp++) begin
-        req.insn.instr = (32'h10 << 26) | (1 << 25) | (1 << 15) |
+        req.insn = (32'h10 << 26) | (1 << 25) | (1 << 15) |
           (32'(fp == 0 ? OPMVX : OPFVF) << 12) | (16 << 7) | 32'h57;
         req.req_valid = 1;
         #1;
-        if (!resp.req_ready || resp.error || dut.ara_req_valid_d != (c == 0) ||
+        if (!resp.req_ready || resp.exception.valid || dut.ara_req_valid_d != (c == 0) ||
             (c == 0 && (dut.ara_req_d.vl != 1 || dut.ara_req_d.emul != LMUL_1)))
           $fatal(1,"Scalar insert issued on the wrong cluster or targeted a register group");
         @(negedge clk);
@@ -700,14 +720,14 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
 
       // vmv2r.v v16, v8 with VL=0 and a start in the second cluster round.
       configure(0, EW64);
-      req.insn.instr = (32'h008 << 20) | (1 << 15) | (1 << 12) | 32'h73;
+      req.insn = (32'h008 << 20) | (1 << 15) | (1 << 12) | 32'h73;
       req.rs1 = 64'(4*clusters+1);
       req.req_valid = 1;
       @(negedge clk);
-      req.insn.instr = (32'h27 << 26) | (1 << 25) | (8 << 20) | (1 << 15) |
+      req.insn = (32'h27 << 26) | (1 << 25) | (8 << 20) | (1 << 15) |
         (3 << 12) | (16 << 7) | 32'h57;
       #1;
-      if (resp.error || !dut.ara_req_valid_d || dut.ara_req_d.op != VMVNR ||
+      if (resp.exception.valid || !dut.ara_req_valid_d || dut.ara_req_d.op != VMVNR ||
           dut.ara_req_d.vl != VLEN/32 || dut.ara_req_d.vl_cluster != clusters * VLEN/32 ||
           dut.ara_req_d.vstart != (c == 0 ? 5 : 4))
         $fatal(1,"Whole move lost its effective length or cluster-local start");
@@ -722,6 +742,37 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     $display("PASS register move decode: C=%0d",clusters);
   endtask
 
+  task automatic check_address_exception();
+    rst_n = 0;
+    req = '0;
+    backend_resp_valid = 0;
+    log_clusters = num_cluster_t'(1);
+    cluster_id = '0;
+    repeat (2) @(negedge clk);
+    rst_n = 1;
+    configure(8, EW8);
+
+    req.insn = vle(EW8);
+    req.trans_id = 1;
+    req.req_valid = 1;
+    @(posedge clk);
+    @(negedge clk);
+    backend_resp.exception = '{valid: 1, cause: riscv::LD_ADDR_MISALIGNED,
+                               tval: 64'h8000_0103, default: '0};
+    backend_resp.exception_vstart = 3;
+    backend_resp_valid = 1;
+    #1;
+    if (!resp.req_ready || !resp.resp_valid || resp.exception != backend_resp.exception ||
+        resp.trans_id != req.trans_id || dut.ara_req_valid_d)
+      $fatal(1, "CVA6 response lost the address exception or transaction ID");
+    @(posedge clk);
+    @(negedge clk);
+    if (dut.vstart_q != 3) $fatal(1, "Address exception did not update vstart");
+    req = '0;
+    backend_resp = '0;
+    backend_resp_valid = 0;
+  endtask
+
   initial begin
     int cases;
     int lengths[13];
@@ -733,7 +784,8 @@ module ara_dispatcher_reshuffle_case(output logic done = 0);
     check_case(2, 0, EW64, 127);
     check_float_scalar_move();
     check_mask_tag_is_not_sew();
-    cases += 3;
+    check_address_exception();
+    cases += 4;
     for (int clusters = 2; clusters <= 16; clusters *= 2) begin
       check_register_moves(clusters);
       check_iota(clusters);
@@ -798,6 +850,7 @@ endmodule
 module ara_dispatcher_runtime_case(output logic done = 0);
   import ara_pkg::*;
   import rvv_pkg::*;
+  import ara_dispatcher_tb_pkg::*;
   localparam int Lanes = 4;
   logic clk = 0, rst_n = 0;
   always #5 clk = ~clk;
@@ -808,7 +861,11 @@ module ara_dispatcher_runtime_case(output logic done = 0);
   ara_req_t backend_req;
   logic backend_valid;
 
-  ara_dispatcher #(.NrLanes(Lanes)) dut (
+  ara_dispatcher #(
+    .NrLanes(Lanes), .CVA6Cfg(CVA6Cfg),
+    .accelerator_req_t(accelerator_req_t), .accelerator_resp_t(accelerator_resp_t),
+    .ara_req_t(ara_req_t), .ara_resp_t(ara_resp_t)
+  ) dut (
     .clk_i(clk), .rst_ni(rst_n), .num_clusters_i(log_clusters),
     .cluster_id_i(cluster_id), .acc_req_i(req), .acc_resp_o(resp),
     .ara_req_o(backend_req), .ara_req_valid_o(backend_valid),
@@ -881,23 +938,23 @@ module ara_dispatcher_runtime_case(output logic done = 0);
     repeat (2) @(negedge clk);
     rst_n = 1;
     // vsetvli x5, x1, e<width>, m8, ta, ma.
-    req.insn.instr = ((32'hc3 | (32'(width) << 3)) << 20) |
+    req.insn = ((32'hc3 | (32'(width) << 3)) << 20) |
                      (1 << 15) | (7 << 12) | (5 << 7) | 32'h57;
     req.rs1 = elen_t'(total);
     req.req_valid = 1;
     req.resp_ready = 1;
     #1;
-    if (!resp.req_ready || resp.error || resp.result != elen_t'(total))
+    if (!resp.req_ready || resp.exception.valid || resp.result != elen_t'(total))
       $fatal(1, "Runtime configuration rejected C=%0d EW=%0d", clusters, width);
     @(posedge clk);
     @(negedge clk);
     // vslideup.vx v8, v16, x1: aligned m8 groups, offset by one row plus three elements.
-    req.insn.instr = (14 << 26) | (1 << 25) | (16 << 20) |
+    req.insn = (14 << 26) | (1 << 25) | (16 << 20) |
                      (1 << 15) | (4 << 12) | (8 << 7) | 32'h57;
     req.rs1 = elen_t'(word_elements + 3);
     #1;
-    if (resp.error || !resp.req_ready)
-      $fatal(1, "Decoded slide mismatch C=%0d EW=%0d error=%0b", clusters, width, resp.error);
+    if (resp.exception.valid || !resp.req_ready)
+      $fatal(1, "Decoded slide mismatch C=%0d EW=%0d error=%0b", clusters, width, resp.exception.valid);
     @(posedge clk);
     #1;
     if (!backend_valid || backend_req.op != VSLIDEUP ||

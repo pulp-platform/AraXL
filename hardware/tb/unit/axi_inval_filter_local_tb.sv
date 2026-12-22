@@ -6,7 +6,7 @@
 
 `include "axi/typedef.svh"
 
-module axi_inval_filter_case #(
+module axi_inval_filter_local_case #(
   parameter int NrClusters = 2,
   parameter int NumSets = 64
 ) (output logic done);
@@ -38,7 +38,7 @@ module axi_inval_filter_case #(
   bit stalled;
   addr_t stalled_addr;
 
-  axi_inval_filter #(
+  axi_inval_filter_local #(
     .MaxTxns(4), .AddrWidth(64), .L1LineWidth(LineBytes), .NumSets(NumSets),
     .aw_chan_t(aw_t), .req_t(req_t), .resp_t(resp_t)
   ) dut (
@@ -156,12 +156,12 @@ module axi_inval_filter_case #(
   end
 endmodule
 
-module axi_inval_filter_tb;
+module axi_inval_filter_local_tb;
   wire [3:0] done;
-  axi_inval_filter_case #(.NrClusters(2)) c2(done[0]);
-  axi_inval_filter_case #(.NrClusters(4)) c4(done[1]);
-  axi_inval_filter_case #(.NrClusters(8)) c8(done[2]);
-  axi_inval_filter_case #(.NrClusters(16)) c16(done[3]);
+  axi_inval_filter_local_case #(.NrClusters(2)) c2(done[0]);
+  axi_inval_filter_local_case #(.NrClusters(4)) c4(done[1]);
+  axi_inval_filter_local_case #(.NrClusters(8)) c8(done[2]);
+  axi_inval_filter_local_case #(.NrClusters(16)) c16(done[3]);
   initial begin wait (&done); $finish; end
   initial begin #50000; $fatal(1, "invalidation regression timeout"); end
 endmodule

@@ -141,7 +141,8 @@ endif
 bender_defs_veril := $(bender_defs) --define COMMON_CELLS_ASSERTS_OFF
 
 # Targets
-bender_common_targs := -t rtl -t cv64a6_imafdcv_sv39 -t tech_cells_generic_include_tc_sram -t tech_cells_generic_include_tc_clk
+bender_common_targs := -t rtl -t cv64a6_imafdcv_sv39 -t exclude_first_pass_decoder \
+                      -t tech_cells_generic_include_tc_sram -t tech_cells_generic_include_tc_clk
 bender_targs_simc     := $(bender_common_targs) -t ara_test -t cva6_test
 bender_targs_veril    := $(bender_common_targs) -t ara_test -t cva6_test -t verilator
 bender_targs_spyglass := $(bender_common_targs) -t spyglass
@@ -174,7 +175,7 @@ checkout: $(BENDER)
 	echo "Applying patches..."
 	git -C "$(ROOT_DIR)/deps/axi" apply "$(ARA_DIR)/patches/AraXL-64L.patch"
 	git -C "$(ROOT_DIR)/deps/tech_cells_generic" apply "$(ARA_DIR)/hardware/patches/0001-tech-cells-generic-sram.patch"
-	git -C "$(ROOT_DIR)/deps/ariane" apply "$(ARA_DIR)/hardware/patches/0002-cva6-accelerator-dispatch-handshake.patch"
+	git -C "$(ROOT_DIR)/deps/cva6" apply "$(ARA_DIR)/hardware/patches/0002-cva6-accelerator-dispatch-handshake.patch"
 
 # Library
 .PHONY: lib
