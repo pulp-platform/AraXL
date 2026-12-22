@@ -988,6 +988,7 @@ module vmfpu import ara_pkg::*; import rvv_pkg::*; import fpnew_pkg::*;
     fpnew_top #(
       .Features      (FPUFeatures      ),
       .Implementation(FPUImplementation),
+      .DivSqrtSel    (fpnew_pkg::PULP  ),
       .TagType       (strb_t           ),
       .TrueSIMDClass (TrueSIMDClass    ),
       .EnableSIMDMask(EnableSIMDMask   )
@@ -1012,7 +1013,8 @@ module vmfpu import ara_pkg::*; import rvv_pkg::*; import fpnew_pkg::*;
       .tag_o         (vfpu_tag_out   ),
       .out_valid_o   (vfpu_out_valid ),
       .out_ready_i   (vfpu_out_ready ),
-      .busy_o        (/* Unused */   )
+      .busy_o        (/* Unused */   ),
+      .early_valid_o (/* Unused */   )
     );
 
 `ifndef TARGET_SYNTHESIS

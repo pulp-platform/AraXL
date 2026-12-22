@@ -66,7 +66,7 @@ Register one testbench per DUT module, named `<module>_tb.sv`. Keep that module'
 | Test | Main checks |
 | --- | --- |
 | `align_stage` | Unit-stride/indexed response transitions, retirement of the previous instruction's final beat, and downstream backpressure. |
-| `axi_inval_filter` | Per-burst invalidation coverage, repeated cache sets, line crossings, queued addresses, backpressure, and disabled coherence. |
+| `axi_inval_filter_local` | Per-burst invalidation coverage, repeated cache sets, line crossings, queued addresses, backpressure, and disabled coherence. |
 | `global_ldst` | Response stability, selected-cluster readiness, element order, partial final groups, and handshake conservation. |
 | `shuffle_stage` | Mask-bit participation, inactive clusters, address barriers, data conservation, queued unit-stride/indexed stores, width changes, tail preservation, and backpressure. |
 | `ara_dispatcher` | Reshuffle decisions, mask decode and layout conversions, delayed responses, and runtime cluster configuration across element widths and tails. |

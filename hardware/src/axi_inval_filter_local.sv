@@ -7,13 +7,13 @@
 // Listens to AXI4 AW channel and issue single cacheline invalidations.
 // All other channels are passed through.
 
-module axi_inval_filter #(
+module axi_inval_filter_local #(
     // Maximum number of AXI write bursts outstanding at the same time
     parameter int  unsigned MaxTxns     = 32'd0,
     // AXI Bus Types
     parameter int  unsigned AddrWidth   = 32'd0,
     parameter int  unsigned L1LineWidth = 32'd0,
-    parameter int  unsigned NumSets     = 32'd0,  
+    parameter int  unsigned NumSets     = 32'd0,
     parameter type          aw_chan_t   = logic,
     parameter type          req_t       = logic,
     parameter type          resp_t      = logic
@@ -159,4 +159,4 @@ module axi_inval_filter #(
     .pop_i      ( aw_fifo_pop   )
   );
 
-endmodule : axi_inval_filter
+endmodule : axi_inval_filter_local

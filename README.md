@@ -167,9 +167,8 @@ We also provide the `simv` makefile target to run simulations with the Verilator
 ```bash
 # Go to the hardware folder
 cd hardware
-# Apply the patches (only need to run this once)
-make apply-patches
 # Only compile the hardware without running the simulation.
+# Ensure patches are already applied
 make verilate
 # Run the simulation with the *hello_world* binary loaded
 app=hello_world make simv

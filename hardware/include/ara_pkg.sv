@@ -241,14 +241,6 @@ package ara_pkg;
     logic [51:0] m;
   } fp64_t;
 
-  /////////////////////////////
-  //  Accelerator interface  //
-  /////////////////////////////
-
-  // Use Ariane's accelerator interface.
-  typedef acc_pkg::accelerator_req_t accelerator_req_t;
-  typedef acc_pkg::accelerator_resp_t accelerator_resp_t;
-
   /////////////////////////
   //  Backend interface  //
   /////////////////////////
@@ -339,17 +331,6 @@ package ara_pkg;
     // Indicates if request is reshuffle
     logic is_reshuffle;
   } ara_req_t;
-
-  typedef struct packed {
-    // Scalar response
-    elen_t resp;
-
-    // Instruction triggered an error
-    logic error;
-
-    // New value for vstart
-    vlen_t error_vl;
-  } ara_resp_t;
 
   ////////////////////
   //  PE interface  //

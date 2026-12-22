@@ -6,6 +6,8 @@
 // Description:
 // Ara's top-level, interfacing with Ariane.
 
+`include "ara/intf_typedef.svh"
+
 module ara import ara_pkg::*; import rvv_pkg::*; #(
     // RVV Parameters
     parameter  int           unsigned NrLanes      = 0,  // Number of parallel vector lanes.
@@ -15,6 +17,16 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     parameter  fpext_support_e        FPExtSupport = FPExtSupportEnable,
     // Support for fixed-point data types
     parameter  fixpt_support_e        FixPtSupport = FixedPointEnable,
+
+    // Ariane configuration
+    parameter config_pkg::cva6_cfg_t            CVA6Cfg            = config_pkg::cva6_cfg_empty,
+    // CVA6-related parameters
+    parameter type                              exception_t        = logic,
+    parameter type                              accelerator_req_t  = logic,
+    parameter type                              accelerator_resp_t = logic,
+    parameter type                              cva6_to_acc_t      = logic,
+    parameter type                              acc_to_cva6_t      = logic,
+
     // AXI Interface
     parameter  int           unsigned AxiDataWidth = 0,
     parameter  int           unsigned AxiAddrWidth = 0,
@@ -45,8 +57,8 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     input  id_cluster_t       cluster_id_i,
     input num_cluster_t       num_clusters_i,
     // Interface with Ariane
-    input  accelerator_req_t  acc_req_i,
-    output accelerator_resp_t acc_resp_o,
+    input  cva6_to_acc_t      acc_req_i,
+    output acc_to_cva6_t      acc_resp_o,
     // AXI interface
     output axi_req_t          axi_req_o,
     input  axi_resp_t         axi_resp_i,
@@ -92,9 +104,13 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
   localparam int unsigned StrbWidth = DataWidth / 8;
   typedef logic [StrbWidth-1:0] strb_t;
 
+  `ARA_TYPEDEF_RESP(ara_resp_t, exception_t)
+
   //////////////////
   //  Dispatcher  //
   //////////////////
+
+  assign acc_resp_o.acc_mmu_req = '0;
 
   // Interface with the sequencer
   ara_req_t                     ara_req;
@@ -116,7 +132,12 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
   vxrm_t     [NrLanes-1:0]      alu_vxrm;
 
   ara_dispatcher #(
-    .NrLanes     (NrLanes    )
+    .NrLanes           (NrLanes           ),
+    .CVA6Cfg           (CVA6Cfg           ),
+    .accelerator_req_t (accelerator_req_t ),
+    .accelerator_resp_t(accelerator_resp_t),
+    .ara_req_t         (ara_req_t         ),
+    .ara_resp_t        (ara_resp_t        )
   ) i_dispatcher (
     .clk_i              (clk_i            ),
     .rst_ni             (rst_ni           ),
@@ -124,8 +145,8 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .num_clusters_i     (num_clusters_i   ),
     .cluster_id_i       (cluster_id_i     ),
     // Interface with Ariane
-    .acc_req_i          (acc_req_i        ),
-    .acc_resp_o         (acc_resp_o       ),
+    .acc_req_i          (acc_req_i.acc_req  ),
+    .acc_resp_o         (acc_resp_o.acc_resp),
     // Interface with the sequencer
     .ara_req_o          (ara_req          ),
     .ara_req_valid_o    (ara_req_valid    ),
@@ -158,8 +179,8 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
   pe_resp_t          [NrPEs-1:0]   pe_resp;
   // Interface with the address generator
   logic                            addrgen_ack;
-  logic                            addrgen_error;
-  vlen_t                           addrgen_error_vl;
+  exception_t                      addrgen_exception;
+  vlen_t                           addrgen_exception_vstart;
   logic              [NrLanes-1:0] alu_vinsn_done;
   logic              [NrLanes-1:0] mfpu_vinsn_done;
   // Interface with the operand requesters
@@ -193,7 +214,12 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
   elen_t                                       vfirst_idx;
   logic                                        broadcast_valid;
 
-  ara_sequencer #(.NrLanes(NrLanes)) i_sequencer (
+  ara_sequencer #(
+    .NrLanes    (NrLanes    ),
+    .exception_t(exception_t),
+    .ara_req_t  (ara_req_t  ),
+    .ara_resp_t (ara_resp_t )
+    ) i_sequencer (
     .clk_i                 (clk_i                    ),
     .rst_ni                (rst_ni                   ),
     // Interface with the dispatcher
@@ -219,9 +245,9 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .pe_scalar_resp_valid_i(pe_req.op inside{[VCPOP:VFIRST], VREDSUM, VREDMIN} ? (pe_req.broadcast ? ((sldu_red_completed && broadcast_valid) | result_scalar_valid ) : (sldu_red_completed | result_scalar_valid)) : masku_operand_valid[0][1]), // MaskB OpQueue Valid
     .pe_scalar_resp_ready_o(pe_scalar_resp_ready     ),
     // Interface with the address generator
-    .addrgen_ack_i         (addrgen_ack              ),
-    .addrgen_error_i       (addrgen_error            ),
-    .addrgen_error_vl_i    (addrgen_error_vl         )
+    .addrgen_ack_i             (addrgen_ack             ),
+    .addrgen_exception_i       (addrgen_exception       ),
+    .addrgen_exception_vstart_i(addrgen_exception_vstart)
   );
 
   // Scalar move support
@@ -376,6 +402,7 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
 
   vlsu #(
     .NrLanes     (NrLanes     ),
+    .exception_t (exception_t ),
     .AxiDataWidth(AxiDataWidth),
     .AxiAddrWidth(AxiAddrWidth),
     .axi_ar_t    (axi_ar_t    ),
@@ -412,8 +439,8 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
     .pe_req_ready_o             (pe_req_ready[NrLanes+OffsetStore : NrLanes+OffsetLoad]),
     .pe_resp_o                  (pe_resp[NrLanes+OffsetStore : NrLanes+OffsetLoad]     ),
     .addrgen_ack_o              (addrgen_ack                                           ),
-    .addrgen_error_o            (addrgen_error                                         ),
-    .addrgen_error_vl_o         (addrgen_error_vl                                      ),
+    .addrgen_exception_o        (addrgen_exception                                     ),
+    .addrgen_exception_vstart_o (addrgen_exception_vstart                              ),
     // Interface with the Mask unit
     .mask_i                     (mask                                                  ),
     .mask_valid_i               (mask_valid                                            ),
@@ -583,15 +610,15 @@ module ara import ara_pkg::*; import rvv_pkg::*; #(
   if (ara_pkg::VLEN != 2**$clog2(ara_pkg::VLEN))
     $error("[ara] The vector length must be a power of two.");
 
-  if (RVVD(FPUSupport) && !ariane_pkg::RVD)
+  if (RVVD(FPUSupport) && !CVA6Cfg.RVD)
     $error(
       "[ara] Cannot support double-precision floating-point on Ara if Ariane does not support it.");
 
-  if (RVVF(FPUSupport) && !ariane_pkg::RVF)
+  if (RVVF(FPUSupport) && !CVA6Cfg.RVF)
     $error(
       "[ara] Cannot support single-precision floating-point on Ara if Ariane does not support it.");
 
-  if (RVVH(FPUSupport) && !ariane_pkg::XF16)
+  if (RVVH(FPUSupport) && !CVA6Cfg.XF16)
     $error(
       "[ara] Cannot support half-precision floating-point on Ara if Ariane does not support it.");
 
