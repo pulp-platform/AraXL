@@ -135,7 +135,7 @@ void exp_1xf64_asm_bmark(double *exponents, double *results, size_t len) {
       asm volatile("vfmv.v.f v6,  %0" ::"f"(1.3981999507E-3) : "v6"); // cephes_exp_p1
       asm volatile("vmv.v.i  v12, 0" ::: "v12");                      // zero
       asm volatile("vfmv.v.f v11, %0" ::"f"(1.0) : "v11");            // one
-      asm volatile("vmerge.vvm\tv16, v12, v11, v0" ::: "v16");
+      asm volatile("vmerge.vvm v16, v12, v11, v0" ::: "v16");
       asm volatile("vfmv.v.f v7,  %0" ::"f"(8.3334519073E-3) : "v7"); // cephes_exp_p2
       asm volatile("vfsub.vv v13, v15, v16" ::: "v13");
       asm volatile("vfmv.v.f v8,  %0" ::"f"(4.1665795894E-2) : "v8"); // cephes_exp_p3
@@ -151,7 +151,7 @@ void exp_1xf64_asm_bmark(double *exponents, double *results, size_t len) {
       asm volatile("vfcvt.x.f.v  v14, v13" ::: "v14");
       asm volatile("vfcvt.f.x.v  v15, v14" ::: "v15");
       asm volatile("vmflt.vv v0, v13, v15" ::: "v0");
-      asm volatile("vmerge.vvm\tv16, v12, v11, v0" ::: "v16");
+      asm volatile("vmerge.vvm v16, v12, v11, v0" ::: "v16");
       asm volatile("vfsub.vv v13, v15, v16" ::: "v13");
       asm volatile("vfmul.vv v15, v13, v3" ::: "v15");
       asm volatile("vfmul.vv v17, v13, v4" ::: "v17");
@@ -161,13 +161,13 @@ void exp_1xf64_asm_bmark(double *exponents, double *results, size_t len) {
     asm volatile("vfsub.vv v30, v30, v17" ::: "v30");
     asm volatile("vfmul.vv v17, v30, v30" ::: "v17");
 
-    asm volatile("vmv.v.v\tv20, v5" ::: "v20");
-    asm volatile("vfmadd.vv\tv20, v30, v6" ::: "v20");
-    asm volatile("vfmadd.vv\tv20, v30, v7" ::: "v20");
-    asm volatile("vfmadd.vv\tv20, v30, v8" ::: "v20");
-    asm volatile("vfmadd.vv\tv20, v30, v9" ::: "v20");
-    asm volatile("vfmadd.vv\tv20, v30, v10" ::: "v20");
-    asm volatile("vfmadd.vv\tv20, v17, v30" ::: "v20");
+    asm volatile("vmv.v.v v20, v5" ::: "v20");
+    asm volatile("vfmadd.vv v20, v30, v6" ::: "v20");
+    asm volatile("vfmadd.vv v20, v30, v7" ::: "v20");
+    asm volatile("vfmadd.vv v20, v30, v8" ::: "v20");
+    asm volatile("vfmadd.vv v20, v30, v9" ::: "v20");
+    asm volatile("vfmadd.vv v20, v30, v10" ::: "v20");
+    asm volatile("vfmadd.vv v20, v17, v30" ::: "v20");
 
     // Preload vector
     if (avl - vl > 0) {
@@ -176,7 +176,7 @@ void exp_1xf64_asm_bmark(double *exponents, double *results, size_t len) {
       asm volatile("vsetvli zero, %0, e64, m1, ta, ma" ::"r"(vl));
     }
 
-    asm volatile("vfadd.vv\tv20, v20, v11" ::: "v20");
+    asm volatile("vfadd.vv v20, v20, v11" ::: "v20");
 
     asm volatile("vfcvt.x.f.v  v18, v13" ::: "v18");
     asm volatile("vmv.v.x v19, %0" ::"r"(1023) : "v19");
